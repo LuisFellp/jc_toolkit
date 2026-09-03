@@ -11,7 +11,7 @@ using System.Runtime.CompilerServices;
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("CTCaer Designs S.A.")]
 [assembly: AssemblyProduct("Joy-Con Color Picker")]
-[assembly: AssemblyCopyright("CTCaer ©")]
+[assembly: AssemblyCopyright("CTCaer Â©")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]		
 

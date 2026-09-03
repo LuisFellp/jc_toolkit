@@ -687,7 +687,7 @@ namespace jcColor {
             this.m_lbl_Hue_Symbol.Name = "m_lbl_Hue_Symbol";
             this.m_lbl_Hue_Symbol.Size = new System.Drawing.Size(14, 18);
             this.m_lbl_Hue_Symbol.TabIndex = 40;
-            this.m_lbl_Hue_Symbol.Text = "°";
+            this.m_lbl_Hue_Symbol.Text = "Â°";
             // 
             // m_lbl_Saturation_Symbol
             // 

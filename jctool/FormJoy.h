@@ -4,6 +4,7 @@
 #pragma once
 #include <iomanip>
 #include <sstream>
+#include <vcclr.h>
 
 #include <msclr\marshal_cppstd.h>
 
@@ -12,11 +13,127 @@
 
 namespace CppWinFormJoy {
     using namespace System::ComponentModel;
+    using namespace System::Collections::Generic;
     using namespace System::Drawing;
     using namespace System::Globalization;
     using namespace System::IO;
     using namespace System::Resources;
+    using namespace System::Threading;
     using namespace System::Windows::Forms;
+
+public ref class DeviceUiState
+{
+public:
+    String^ serialNumber;
+    String^ firmware;
+    String^ macAddress;
+    String^ deviceName;
+    String^ customName;
+    String^ batteryText;
+    String^ temperatureText;
+    String^ rumbleFileName;
+    String^ rumbleTypeText;
+    String^ rumbleSampleText;
+    String^ rumbleLoopText;
+    array<byte>^ rumbleLoadedFile;
+    array<byte>^ rumbleConvertedFile;
+    array<byte>^ backupSpi;
+    String^ backupHash;
+    String^ calibrationReadMac;
+    int rumbleFileType;
+    int rumbleSampleRate;
+    int rumbleSamples;
+    int rumbleLoopStart;
+    int rumbleLoopEnd;
+    int rumbleLoopWait;
+    int lowAmp;
+    int lowFrequency;
+    int highAmp;
+    int highFrequency;
+    int rumbleConverted;
+    bool hasDeviceInfo;
+    bool allowFullRestore;
+    bool calibrationReadValid;
+    Image^ previewImage;
+    Image^ irImage;
+    Color bodyColor;
+    Color buttonsColor;
+    Color leftGripColor;
+    Color rightGripColor;
+    Dictionary<String^, Object^>^ controlValues;
+
+    DeviceUiState()
+    {
+        serialNumber = L"";
+        firmware = L"";
+        macAddress = L"";
+        deviceName = L"";
+        customName = L"";
+        batteryText = L"";
+        temperatureText = L"";
+        rumbleFileName = L"No file loaded";
+        rumbleTypeText = L"";
+        rumbleSampleText = L"";
+        rumbleLoopText = L"0";
+        backupHash = L"";
+        calibrationReadMac = L"";
+        rumbleFileType = 0;
+        rumbleSampleRate = 0;
+        rumbleSamples = 0;
+        rumbleLoopStart = 0;
+        rumbleLoopEnd = 0;
+        rumbleLoopWait = 0;
+        lowAmp = lowFrequency = highAmp = highFrequency = 10;
+        rumbleConverted = 0;
+        hasDeviceInfo = false;
+        allowFullRestore = false;
+        calibrationReadValid = false;
+        previewImage = nullptr;
+        irImage = nullptr;
+        bodyColor = Color::Empty;
+        buttonsColor = Color::Empty;
+        leftGripColor = Color::Empty;
+        rightGripColor = Color::Empty;
+        controlValues = gcnew Dictionary<String^, Object^>();
+    }
+};
+
+public ref class RumbleTaskRequest
+{
+public:
+    IntPtr nativeDevice;
+    array<byte>^ loadedFile;
+    array<byte>^ convertedFile;
+    int fileType;
+    int sampleRate;
+    int samples;
+    int loopStart;
+    int loopEnd;
+    int loopWait;
+    int loopTimes;
+};
+
+public ref class SpiBackupTaskRequest
+{
+public:
+    IntPtr nativeDevice;
+    String^ fileName;
+};
+
+public ref class DeviceTaskRequest
+{
+public:
+    IntPtr nativeDevice;
+    int taskKind;
+};
+
+public ref class IrTaskRequest
+{
+public:
+    IntPtr nativeDevice;
+    IntPtr nativeConfig;
+    bool photo;
+};
 
 /// <summary>
 /// Summary for FormJoy
@@ -24,9 +141,18 @@ namespace CppWinFormJoy {
 public ref class FormJoy : public System::Windows::Forms::Form
 {
     public: static FormJoy^ myform1;
+    private: delegate void SessionControlTextDelegate(int slot, String^ controlName, String^ value, bool append);
 
+    public:
     FormJoy(void)
     {
+        activeSlot     = -1;
+        shuttingDown   = false;
+        restoringDeviceUi = false;
+        compactLayoutReady = false;
+        validated_backup_hash = L"";
+        calibration_read_valid = false;
+        calibration_read_mac = L"";
         handler_close   = 0;
         option_is_on    = 0;
         vib_file_type   = 0;
@@ -37,9 +163,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
         vib_loop_wait   = 0;
         disable_expert_mode = true;
         temp_celsius        = true;
-
-        silence_input_report();
-        set_led_busy();
 
         InitializeComponent();
 
@@ -57,8 +180,20 @@ public ref class FormJoy : public System::Windows::Forms::Form
         this->grpBox_IRSettings->Location       = System::Drawing::Point(14, 120);
         this->grpBox_editCalModel->Location     = System::Drawing::Point(14, 120);
 
-        // Get controller info
-        full_refresh(false);
+        initializeMultiDeviceUi();
+
+        device_context *device = current_device_context();
+        if (device && device->connected) {
+            activeSlot = device->slot;
+            silence_input_report();
+            set_led_busy();
+            device->initialized = true;
+            full_refresh(false);
+            saveActiveDeviceState();
+        }
+        else {
+            showNoDeviceSelected();
+        }
         
         // Set properties that otherwise get removed by Designer in InitializeComponent()
         this->comboBox_rstOption->Items->Add("Restore Color");
@@ -110,11 +245,13 @@ public ref class FormJoy : public System::Windows::Forms::Form
         
         // Final form window adjustments
         this->CenterToScreen();
-        this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         reset_window_option(true);
+        compactLayoutReady = true;
+        refreshDeviceStatusUi();
 
         //Done drawing!
-        send_rumble();
+        if (device_connection())
+            send_rumble();
     }
 
     protected:
@@ -123,6 +260,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         /// </summary>
         ~FormJoy()
         {
+            if (taskOverviewTimer)
+                taskOverviewTimer->Stop();
             if (components)
             {
                 delete components;
@@ -131,6 +270,22 @@ public ref class FormJoy : public System::Windows::Forms::Form
     
 
 #pragma region Class Variables
+    private: int activeSlot;
+    private: bool shuttingDown;
+    private: bool restoringDeviceUi;
+    private: bool compactLayoutReady;
+    private: String^ validated_backup_hash;
+    private: bool calibration_read_valid;
+    private: String^ calibration_read_mac;
+    private: array<DeviceUiState^>^ deviceUiStates;
+    private: array<Button^>^ deviceSlotButtons;
+    private: array<LinkLabel^>^ taskOverviewRows;
+    private: array<System::Windows::Forms::ContextMenuStrip^>^ deviceSlotMenus;
+    private: Panel^ deviceStripPanel;
+    private: Panel^ taskOverviewPanel;
+    private: Label^ taskOverviewTitle;
+    private: System::Windows::Forms::Timer^ taskOverviewTimer;
+    private: array<Thread^>^ deviceWorkers;
     private: int handler_close;
     private: int option_is_on;
     private: bool allow_full_restore;
@@ -872,8 +1027,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->lbl_spiProggressDesc->Name = L"lbl_spiProggressDesc";
             this->lbl_spiProggressDesc->Size = System::Drawing::Size(279, 97);
             this->lbl_spiProggressDesc->TabIndex = 0;
-            this->lbl_spiProggressDesc->Text = L"Dumping SPI flash chip!\nThis will take around 10 minutes...\n\nDon\'t disconnect you"
-                L"r device!";
+            this->lbl_spiProggressDesc->Text = L"Creating a verified SPI backup...\nThis can take around 20 minutes.\n\nDon\'t disconnect "
+                L"your device!";
             this->lbl_spiProggressDesc->TextAlign = System::Drawing::ContentAlignment::MiddleCenter;
             // 
             // textBoxSN
@@ -2740,7 +2895,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->chkBox_IRDimLeds->RightToLeft = System::Windows::Forms::RightToLeft::No;
             this->chkBox_IRDimLeds->Size = System::Drawing::Size(195, 21);
             this->chkBox_IRDimLeds->TabIndex = 27;
-            this->chkBox_IRDimLeds->Text = L"Near/Wide  (130�)  Leds 3/4";
+            this->chkBox_IRDimLeds->Text = L"Near/Wide  (130째)  Leds 3/4";
             // 
             // chkBox_IRBrightLeds
             // 
@@ -2756,7 +2911,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->chkBox_IRBrightLeds->RightToLeft = System::Windows::Forms::RightToLeft::No;
             this->chkBox_IRBrightLeds->Size = System::Drawing::Size(195, 21);
             this->chkBox_IRBrightLeds->TabIndex = 26;
-            this->chkBox_IRBrightLeds->Text = L"Far/Narrow   (75�)  Leds 1/2";
+            this->chkBox_IRBrightLeds->Text = L"Far/Narrow   (75째)  Leds 1/2";
             // 
             // grpBox_IRRes
             // 
@@ -3966,7 +4121,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->Name = L"FormJoy";
             this->SizeGripStyle = System::Windows::Forms::SizeGripStyle::Hide;
             this->StartPosition = System::Windows::Forms::FormStartPosition::CenterScreen;
-            this->Text = L"Joy-Con Toolkit v5.2.0";
+            this->Text = L"Joy-Con Toolkit v5.3.0 Multi-device";
             this->FormClosing += gcnew System::Windows::Forms::FormClosingEventHandler(this, &FormJoy::Form1_FormClosing);
             this->SizeChanged += gcnew System::EventHandler(this, &FormJoy::fixToolstripOverlap);
             this->grpBox_Color->ResumeLayout(false);
@@ -4066,7 +4221,994 @@ public ref class FormJoy : public System::Windows::Forms::Form
     // Functions
     //////////////
 
+    private: String^ deviceTypeName(int type) {
+        if (type == 1) return L"Joy-Con (L)";
+        if (type == 2) return L"Joy-Con (R)";
+        if (type == 3) return L"Pro Controller";
+        return L"Unknown device";
+    }
+
+    private: System::Void applyDeviceCapabilities(device_context *device) {
+        if (!device)
+            return;
+        this->btn_changeGripsColor->Enabled = device->device_type == 3;
+        this->iRCameraToolStripMenuItem->Enabled = device->device_type == 2;
+        this->grpBox_nfc->Enabled = device->device_type != 1;
+    }
+
+    private: String^ taskTypeName(int task) {
+        if (task == DEVICE_TASK_RUMBLE) return L"HD Rumble";
+        if (task == DEVICE_TASK_SPI_BACKUP) return L"SPI backup";
+        if (task == DEVICE_TASK_BUTTON_TEST) return L"Button test";
+        if (task == DEVICE_TASK_IR) return L"IR camera";
+        if (task == DEVICE_TASK_NFC) return L"NFC scan";
+        if (task == DEVICE_TASK_RESTORE) return L"Full restore";
+        return L"";
+    }
+
+    private: String^ formatTaskTime(unsigned long long milliseconds) {
+        TimeSpan value = TimeSpan::FromMilliseconds((double)milliseconds);
+        if (value.TotalHours >= 1.0)
+            return String::Format(L"{0:D2}:{1:D2}:{2:D2}", (int)value.TotalHours, value.Minutes, value.Seconds);
+        return String::Format(L"{0:D2}:{1:D2}", value.Minutes, value.Seconds);
+    }
+
+    private: u32 readLittleEndian32(array<byte>^ data, int offset) {
+        return (u32)data[offset] | ((u32)data[offset + 1] << 8) |
+            ((u32)data[offset + 2] << 16) | ((u32)data[offset + 3] << 24);
+    }
+
+    private: u32 readBigEndian32(array<byte>^ data, int offset) {
+        return ((u32)data[offset] << 24) | ((u32)data[offset + 1] << 16) |
+            ((u32)data[offset + 2] << 8) | (u32)data[offset + 3];
+    }
+
+    private: String^ calculateFileSha256(String^ path) {
+        FileStream^ stream = File::OpenRead(path);
+        System::Security::Cryptography::SHA256^ sha =
+            System::Security::Cryptography::SHA256::Create();
+        array<byte>^ hash = sha->ComputeHash(stream);
+        delete stream;
+        delete sha;
+        return BitConverter::ToString(hash)->Replace(L"-", L"")->ToLowerInvariant();
+    }
+
+    private: String^ calculateBytesSha256(array<byte>^ data) {
+        if (!data)
+            return L"";
+        System::Security::Cryptography::SHA256^ sha =
+            System::Security::Cryptography::SHA256::Create();
+        array<byte>^ hash = sha->ComputeHash(data);
+        delete sha;
+        return BitConverter::ToString(hash)->Replace(L"-", L"")->ToLowerInvariant();
+    }
+
+    private: System::Void writeBackupChecksum(String^ path) {
+        File::WriteAllText(path + L".sha256", calculateFileSha256(path));
+    }
+
+    private: bool validateBackupChecksum(String^ path, array<byte>^ loadedData) {
+        String^ checksumPath = path + L".sha256";
+        if (!loadedData || !File::Exists(checksumPath))
+            return false;
+        String^ expected = File::ReadAllText(checksumPath)->Trim();
+        return expected->Length == 64 && String::Equals(expected, calculateBytesSha256(loadedData),
+            StringComparison::OrdinalIgnoreCase);
+    }
+
+    private: bool loadedBackupMatchesCurrentController() {
+        if (!this->backup_spi || this->backup_spi->Length != 524288 ||
+            this->backup_spi[0x6012] != handle_ok)
+            return false;
+        unsigned char deviceInfo[10];
+        memset(deviceInfo, 0, sizeof(deviceInfo));
+        if (get_device_info(deviceInfo) != 0)
+            return false;
+        for (int i = 4; i < 10; ++i) {
+            if (deviceInfo[i] != this->backup_spi[0x1A - i + 4])
+                return false;
+        }
+        return true;
+    }
+
+    private: bool loadedBackupHasValidChecksum() {
+        return this->backup_spi && this->backup_spi->Length == 524288 &&
+            !String::IsNullOrWhiteSpace(validated_backup_hash) &&
+            String::Equals(validated_backup_hash, calculateBytesSha256(this->backup_spi),
+                StringComparison::OrdinalIgnoreCase);
+    }
+
+    private: bool calibrationStateMatchesCurrentController() {
+        if (!calibration_read_valid || String::IsNullOrWhiteSpace(calibration_read_mac))
+            return false;
+        unsigned char deviceInfo[10];
+        memset(deviceInfo, 0, sizeof(deviceInfo));
+        if (get_device_info(deviceInfo) != 0)
+            return false;
+        String^ currentMac = String::Format("{0:X2}:{1:X2}:{2:X2}:{3:X2}:{4:X2}:{5:X2}",
+            deviceInfo[4], deviceInfo[5], deviceInfo[6], deviceInfo[7], deviceInfo[8], deviceInfo[9]);
+        return String::Equals(calibration_read_mac, currentMac, StringComparison::OrdinalIgnoreCase);
+    }
+
+    private: System::Void updateCompactLayout(int runningTasks) {
+        if (!compactLayoutReady || !this->IsHandleCreated)
+            return;
+
+        int contentRight = 0;
+        int contentBottom = 0;
+        for each (Control^ control in this->Controls) {
+            if (!control->Visible || control == this->menuStrip1 || control == this->toolStrip1 ||
+                control == deviceStripPanel || control == taskOverviewPanel || control == panel_filler)
+                continue;
+            contentRight = Math::Max(contentRight, control->Right);
+            contentBottom = Math::Max(contentBottom, control->Bottom);
+        }
+
+        int clientWidth = Math::Max(760, contentRight + 16);
+        int taskHeight = runningTasks > 0 ? 91 : 36;
+        int taskTop = Math::Max(220, contentBottom + 12);
+        int clientHeight = taskTop + taskHeight + this->toolStrip1->Height + 8;
+        deviceStripPanel->Size = System::Drawing::Size(clientWidth - 16, 78);
+        taskOverviewPanel->Location = Point(8, taskTop);
+        taskOverviewPanel->Size = System::Drawing::Size(clientWidth - 16, taskHeight);
+        taskOverviewTitle->Size = System::Drawing::Size(clientWidth - 36, 20);
+
+        int slotWidth = (deviceStripPanel->Width - 27) / 4;
+        for (int i = 0; i < 4; ++i) {
+            deviceSlotButtons[i]->Location = Point(6 + i * (slotWidth + 5), 6);
+            deviceSlotButtons[i]->Size = System::Drawing::Size(slotWidth, 66);
+            taskOverviewRows[i]->Size = System::Drawing::Size(clientWidth - 36, 16);
+        }
+
+        System::Drawing::Size desiredSize = System::Drawing::Size(clientWidth, clientHeight);
+        if (this->ClientSize != desiredSize)
+            this->ClientSize = desiredSize;
+    }
+
+    private: System::Void initializeMultiDeviceUi() {
+        deviceUiStates = gcnew array<DeviceUiState^>(4);
+        deviceSlotButtons = gcnew array<Button^>(4);
+        taskOverviewRows = gcnew array<LinkLabel^>(4);
+        deviceSlotMenus = gcnew array<System::Windows::Forms::ContextMenuStrip^>(4);
+        deviceWorkers = gcnew array<Thread^>(4);
+        for (int i = 0; i < 4; ++i)
+            deviceUiStates[i] = gcnew DeviceUiState();
+
+        this->SuspendLayout();
+        for each (Control^ control in this->Controls) {
+            if (control != this->menuStrip1 && control != this->toolStrip1 && control->Top >= 36)
+                control->Top += 88;
+        }
+
+        this->AutoSize = false;
+        this->AutoSizeMode = System::Windows::Forms::AutoSizeMode::GrowOnly;
+        this->MinimumSize = System::Drawing::Size(0, 0);
+        this->ClientSize = System::Drawing::Size(760, 600);
+        this->BackColor = Color::FromArgb(34, 37, 41);
+        this->textBoxDev->Size = System::Drawing::Size(220, 25);
+        this->label_samples->MaximumSize = System::Drawing::Size(196, 0);
+        this->label_samples->Font = gcnew System::Drawing::Font(L"Segoe UI", 8.25F);
+
+        deviceStripPanel = gcnew Panel();
+        deviceStripPanel->Name = L"deviceStripPanel";
+        deviceStripPanel->Location = Point(8, 28);
+        deviceStripPanel->Size = System::Drawing::Size(744, 78);
+        deviceStripPanel->Anchor = static_cast<AnchorStyles>(
+            AnchorStyles::Top | AnchorStyles::Left | AnchorStyles::Right);
+        deviceStripPanel->BackColor = Color::FromArgb(25, 28, 32);
+
+        for (int i = 0; i < 4; ++i) {
+            Button^ slotButton = gcnew Button();
+            slotButton->Name = String::Format(L"deviceSlot{0}", i + 1);
+            slotButton->Tag = i;
+            slotButton->Location = Point(6 + i * 183, 6);
+            slotButton->Size = System::Drawing::Size(178, 66);
+            slotButton->FlatStyle = FlatStyle::Flat;
+            slotButton->FlatAppearance->BorderSize = 1;
+            slotButton->FlatAppearance->BorderColor = Color::FromArgb(105, 105, 105);
+            slotButton->BackColor = Color::FromArgb(43, 47, 52);
+            slotButton->ForeColor = Color::FromArgb(238, 241, 244);
+            slotButton->TextAlign = ContentAlignment::MiddleLeft;
+            slotButton->Font = gcnew System::Drawing::Font(L"Segoe UI", 8.5F, FontStyle::Regular);
+            slotButton->AutoEllipsis = true;
+            slotButton->Click += gcnew EventHandler(this, &FormJoy::deviceSlot_Click);
+            System::Windows::Forms::ContextMenuStrip^ slotMenu =
+                gcnew System::Windows::Forms::ContextMenuStrip();
+            ToolStripMenuItem^ identifyItem = gcnew ToolStripMenuItem(L"Identify controller");
+            identifyItem->Tag = i;
+            identifyItem->Click += gcnew EventHandler(this, &FormJoy::identifyDevice_Click);
+            ToolStripMenuItem^ renameItem = gcnew ToolStripMenuItem(L"Rename slot");
+            renameItem->Tag = i;
+            renameItem->Click += gcnew EventHandler(this, &FormJoy::renameDevice_Click);
+            slotMenu->Items->Add(identifyItem);
+            slotMenu->Items->Add(renameItem);
+            slotButton->ContextMenuStrip = slotMenu;
+            deviceSlotButtons[i] = slotButton;
+            deviceSlotMenus[i] = slotMenu;
+            deviceStripPanel->Controls->Add(slotButton);
+        }
+
+        taskOverviewPanel = gcnew Panel();
+        taskOverviewPanel->Name = L"taskOverviewPanel";
+        taskOverviewPanel->Location = Point(8, 550);
+        taskOverviewPanel->Size = System::Drawing::Size(744, 36);
+        taskOverviewPanel->Anchor = static_cast<AnchorStyles>(
+            AnchorStyles::Left | AnchorStyles::Right);
+        taskOverviewPanel->BackColor = Color::FromArgb(25, 28, 32);
+
+        taskOverviewTitle = gcnew Label();
+        taskOverviewTitle->Location = Point(10, 7);
+        taskOverviewTitle->Size = System::Drawing::Size(720, 20);
+        taskOverviewTitle->ForeColor = Color::FromArgb(69, 220, 180);
+        taskOverviewTitle->Font = gcnew System::Drawing::Font(L"Segoe UI Semibold", 9.0F);
+        taskOverviewPanel->Controls->Add(taskOverviewTitle);
+
+        for (int i = 0; i < 4; ++i) {
+            LinkLabel^ taskRow = gcnew LinkLabel();
+            taskRow->Name = String::Format(L"taskOverviewRow{0}", i + 1);
+            taskRow->Tag = i;
+            taskRow->Location = Point(10, 28 + i * 15);
+            taskRow->Size = System::Drawing::Size(720, 16);
+            taskRow->LinkColor = Color::FromArgb(220, 225, 230);
+            taskRow->ActiveLinkColor = Color::FromArgb(69, 220, 180);
+            taskRow->VisitedLinkColor = taskRow->LinkColor;
+            taskRow->LinkClicked += gcnew LinkLabelLinkClickedEventHandler(this, &FormJoy::taskOverviewRow_LinkClicked);
+            taskOverviewRows[i] = taskRow;
+            taskOverviewPanel->Controls->Add(taskRow);
+        }
+
+        this->Controls->Add(deviceStripPanel);
+        this->Controls->Add(taskOverviewPanel);
+        deviceStripPanel->BringToFront();
+        taskOverviewPanel->BringToFront();
+
+        taskOverviewTimer = gcnew System::Windows::Forms::Timer();
+        taskOverviewTimer->Interval = 250;
+        taskOverviewTimer->Tick += gcnew EventHandler(this, &FormJoy::taskOverviewTimer_Tick);
+        this->Shown += gcnew EventHandler(this, &FormJoy::FormJoy_Shown);
+        taskOverviewTimer->Start();
+        refreshDeviceStatusUi();
+        this->ResumeLayout(false);
+    }
+
+    private: System::Void FormJoy_Shown(System::Object^ sender, System::EventArgs^ e) {
+        refreshDeviceStatusUi();
+    }
+
+    private: System::Void captureControlValues(Control^ root, Dictionary<String^, Object^>^ values) {
+        if (!String::IsNullOrEmpty(root->Name)) {
+            if (dynamic_cast<TextBox^>(root))
+                values[root->Name] = safe_cast<TextBox^>(root)->Text;
+            else if (dynamic_cast<NumericUpDown^>(root))
+                values[root->Name] = safe_cast<NumericUpDown^>(root)->Value;
+            else if (dynamic_cast<TrackBar^>(root))
+                values[root->Name] = safe_cast<TrackBar^>(root)->Value;
+            else if (dynamic_cast<CheckBox^>(root))
+                values[root->Name] = safe_cast<CheckBox^>(root)->Checked;
+            else if (dynamic_cast<RadioButton^>(root))
+                values[root->Name] = safe_cast<RadioButton^>(root)->Checked;
+            else if (dynamic_cast<ComboBox^>(root))
+                values[root->Name] = safe_cast<ComboBox^>(root)->SelectedIndex;
+            else if (dynamic_cast<Label^>(root))
+                values[root->Name] = safe_cast<Label^>(root)->Text;
+        }
+        for each (Control^ child in root->Controls)
+            captureControlValues(child, values);
+    }
+
+    private: System::Void restoreControlValues(Control^ root, Dictionary<String^, Object^>^ values) {
+        Object^ value;
+        if (!String::IsNullOrEmpty(root->Name) && values->TryGetValue(root->Name, value)) {
+            if (dynamic_cast<TextBox^>(root))
+                safe_cast<TextBox^>(root)->Text = safe_cast<String^>(value);
+            else if (dynamic_cast<NumericUpDown^>(root)) {
+                NumericUpDown^ numeric = safe_cast<NumericUpDown^>(root);
+                Decimal number = safe_cast<Decimal>(value);
+                numeric->Value = Math::Min(numeric->Maximum, Math::Max(numeric->Minimum, number));
+            }
+            else if (dynamic_cast<TrackBar^>(root)) {
+                TrackBar^ track = safe_cast<TrackBar^>(root);
+                track->Value = Math::Min(track->Maximum, Math::Max(track->Minimum, safe_cast<int>(value)));
+            }
+            else if (dynamic_cast<CheckBox^>(root))
+                safe_cast<CheckBox^>(root)->Checked = safe_cast<bool>(value);
+            else if (dynamic_cast<RadioButton^>(root))
+                safe_cast<RadioButton^>(root)->Checked = safe_cast<bool>(value);
+            else if (dynamic_cast<ComboBox^>(root)) {
+                ComboBox^ combo = safe_cast<ComboBox^>(root);
+                int index = safe_cast<int>(value);
+                if (index >= -1 && index < combo->Items->Count)
+                    combo->SelectedIndex = index;
+            }
+            else if (dynamic_cast<Label^>(root))
+                safe_cast<Label^>(root)->Text = safe_cast<String^>(value);
+        }
+        for each (Control^ child in root->Controls)
+            restoreControlValues(child, values);
+    }
+
+    private: array<Control^>^ deviceStateRoots() {
+        return gcnew array<Control^> {
+            this->grpBox_Color, this->grpBox_DebugCmd, this->grpBox_Restore,
+            this->grpBox_ChangeSN, this->grpBox_VibPlayer, this->grpBox_ButtonTest,
+            this->grpBox_IR, this->grpBox_IRSettings, this->grpBox_editCalModel,
+            this->grpBox_StickCal, this->grpBox_dev_param, this->grpBox_accGyroCal,
+            this->grpBox_nfc
+        };
+    }
+
+    private: System::Void saveActiveDeviceState() {
+        if (activeSlot < 0 || activeSlot >= 4)
+            return;
+        DeviceUiState^ state = deviceUiStates[activeSlot];
+        state->serialNumber = this->textBoxSN->Text;
+        state->firmware = this->textBoxFW->Text;
+        state->macAddress = this->textBoxMAC->Text;
+        state->deviceName = this->textBoxDev->Text;
+        state->batteryText = this->toolStripLabel_batt->Text;
+        state->temperatureText = this->toolStripLabel_temp->Text;
+        state->rumbleFileName = this->label_hdrumble_filename->Text;
+        state->rumbleTypeText = this->label_vib_loaded->Text;
+        state->rumbleSampleText = this->label_samples->Text;
+        state->rumbleLoopText = this->textBox_vib_loop_times->Text;
+        state->rumbleLoadedFile = this->vib_loaded_file;
+        state->rumbleConvertedFile = this->vib_file_converted;
+        state->backupSpi = this->backup_spi;
+        state->backupHash = validated_backup_hash;
+        state->rumbleFileType = vib_file_type;
+        state->rumbleSampleRate = vib_sample_rate;
+        state->rumbleSamples = vib_samples;
+        state->rumbleLoopStart = vib_loop_start;
+        state->rumbleLoopEnd = vib_loop_end;
+        state->rumbleLoopWait = vib_loop_wait;
+        state->rumbleConverted = vib_converted;
+        state->lowAmp = this->trackBar_lf_amp->Value;
+        state->lowFrequency = this->trackBar_lf_freq->Value;
+        state->highAmp = this->trackBar_hf_amp->Value;
+        state->highFrequency = this->trackBar_hf_freq->Value;
+        state->previewImage = this->pictureBoxPreview->Image;
+        state->irImage = this->pictureBoxIR->Image;
+        state->bodyColor = jcBodyColor;
+        state->buttonsColor = jcButtonsColor;
+        state->leftGripColor = jcGripLeftColor;
+        state->rightGripColor = jcGripRightColor;
+        state->allowFullRestore = allow_full_restore;
+        state->calibrationReadValid = calibration_read_valid;
+        state->calibrationReadMac = calibration_read_mac;
+        state->hasDeviceInfo = device_connection() != 0;
+        for each (Control^ root in deviceStateRoots())
+            captureControlValues(root, state->controlValues);
+    }
+
+    private: System::Void loadDeviceState(int slot) {
+        DeviceUiState^ state = deviceUiStates[slot];
+        restoringDeviceUi = true;
+        this->textBoxSN->Text = state->serialNumber;
+        this->textBoxFW->Text = state->firmware;
+        this->textBoxMAC->Text = state->macAddress;
+        this->textBoxDev->Text = state->deviceName;
+        this->toolStripLabel_batt->Text = state->batteryText;
+        this->toolStripLabel_temp->Text = state->temperatureText;
+        this->label_hdrumble_filename->Text = state->rumbleFileName;
+        this->label_vib_loaded->Text = state->rumbleTypeText;
+        this->label_samples->Text = state->rumbleSampleText;
+        this->textBox_vib_loop_times->Text = state->rumbleLoopText;
+        this->vib_loaded_file = state->rumbleLoadedFile;
+        this->vib_file_converted = state->rumbleConvertedFile;
+        this->backup_spi = state->backupSpi;
+        validated_backup_hash = state->backupHash;
+        vib_file_type = state->rumbleFileType;
+        vib_sample_rate = (u16)state->rumbleSampleRate;
+        vib_samples = (u32)state->rumbleSamples;
+        vib_loop_start = (u32)state->rumbleLoopStart;
+        vib_loop_end = (u32)state->rumbleLoopEnd;
+        vib_loop_wait = (u32)state->rumbleLoopWait;
+        this->trackBar_lf_amp->Value = state->lowAmp;
+        this->trackBar_lf_freq->Value = state->lowFrequency;
+        this->trackBar_hf_amp->Value = state->highAmp;
+        this->trackBar_hf_freq->Value = state->highFrequency;
+        vib_converted = state->rumbleConverted;
+        if (state->previewImage)
+            this->pictureBoxPreview->Image = state->previewImage;
+        if (state->irImage)
+            this->pictureBoxIR->Image = state->irImage;
+        if (!state->bodyColor.IsEmpty)
+            jcBodyColor = state->bodyColor;
+        if (!state->buttonsColor.IsEmpty)
+            jcButtonsColor = state->buttonsColor;
+        if (!state->leftGripColor.IsEmpty)
+            jcGripLeftColor = state->leftGripColor;
+        if (!state->rightGripColor.IsEmpty)
+            jcGripRightColor = state->rightGripColor;
+        allow_full_restore = state->allowFullRestore;
+        calibration_read_valid = state->calibrationReadValid;
+        calibration_read_mac = state->calibrationReadMac;
+        for each (Control^ root in deviceStateRoots())
+            restoreControlValues(root, state->controlValues);
+        this->btn_writeStickParams->Enabled = calibration_read_valid;
+        this->btn_writeUserCal->Enabled = calibration_read_valid;
+
+        device_context *device = get_device_slot(slot);
+        bool playing = device && device->task_kind == DEVICE_TASK_RUMBLE;
+        this->btn_vibPlay->Text = playing ? (device->cancel_requested ? L"Stopping..." : L"Stop") : L"Play";
+        this->btn_vibPlay->Enabled = playing || vib_file_type != 0;
+        this->btn_loadVib->Enabled = !playing;
+        this->groupBox_vib_eq->Enabled = !playing && vib_file_type != 1;
+        restoringDeviceUi = false;
+    }
+
+    private: System::Void showNoDeviceSelected() {
+        activeSlot = -1;
+        if (compactLayoutReady)
+            reset_window_option(true);
+        this->textBoxSN->Text = L"";
+        this->textBoxFW->Text = L"";
+        this->textBoxMAC->Text = L"";
+        validated_backup_hash = L"";
+        calibration_read_valid = false;
+        calibration_read_mac = L"";
+        this->btn_writeStickParams->Enabled = false;
+        this->btn_writeUserCal->Enabled = false;
+        this->textBoxDev->Text = L"No controller selected";
+        this->grpBox_Color->Enabled = false;
+        this->grpBox_Color->Visible = false;
+        this->grpBox_SPI->Visible = false;
+        this->toolStripBtn_Disconnect->Enabled = false;
+    }
+
+    private: System::Void selectDeviceSlot(int slot) {
+        if (handler_close != 0 && slot != activeSlot)
+            return;
+        device_context *device = get_device_slot(slot);
+        if (!device || !device->connected)
+            return;
+
+        this->SuspendLayout();
+        deviceStripPanel->SuspendLayout();
+        saveActiveDeviceState();
+        activeSlot = slot;
+        set_active_device_context(device);
+        applyDeviceCapabilities(device);
+        loadDeviceState(slot);
+        this->grpBox_Color->Enabled = true;
+        if (option_is_on == 0) {
+            this->grpBox_Color->Visible = true;
+            this->grpBox_SPI->Visible = false;
+        }
+        this->toolStripBtn_Disconnect->Enabled = true;
+
+        if (!device->initialized && device->task_kind == DEVICE_TASK_NONE) {
+            silence_input_report();
+            set_led_busy();
+            device->initialized = true;
+        }
+        if (device->task_kind == DEVICE_TASK_NONE) {
+            full_refresh(false);
+            saveActiveDeviceState();
+            device->task_result = 0;
+        }
+        refreshDeviceStatusUi();
+        deviceStripPanel->ResumeLayout(false);
+        this->ResumeLayout(false);
+        this->Invalidate(true);
+    }
+
+    private: System::Void refreshAllDeviceCaches(int preferredSlot) {
+        int firstConnectedSlot = -1;
+        this->SuspendLayout();
+        deviceStripPanel->SuspendLayout();
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            if (!device || !device->connected)
+                continue;
+            if (firstConnectedSlot < 0)
+                firstConnectedSlot = i;
+            if (device->task_kind != DEVICE_TASK_NONE)
+                continue;
+
+            activeSlot = i;
+            set_active_device_context(device);
+            applyDeviceCapabilities(device);
+            loadDeviceState(i);
+            if (!device->initialized) {
+                silence_input_report();
+                set_led_busy();
+                device->initialized = true;
+            }
+            full_refresh(false);
+            saveActiveDeviceState();
+        }
+
+        device_context *preferredDevice = get_device_slot(preferredSlot);
+        int targetSlot = preferredDevice && preferredDevice->connected ? preferredSlot : firstConnectedSlot;
+        if (targetSlot >= 0) {
+            device_context *targetDevice = get_device_slot(targetSlot);
+            activeSlot = targetSlot;
+            set_active_device_context(targetDevice);
+            applyDeviceCapabilities(targetDevice);
+            loadDeviceState(targetSlot);
+            this->grpBox_Color->Enabled = true;
+            if (option_is_on == 0) {
+                this->grpBox_Color->Visible = true;
+                this->grpBox_SPI->Visible = false;
+            }
+        }
+        else {
+            set_active_device_context(nullptr);
+            showNoDeviceSelected();
+        }
+        refreshDeviceStatusUi();
+        deviceStripPanel->ResumeLayout(false);
+        this->ResumeLayout(false);
+        this->Invalidate(true);
+    }
+
+    public: bool runGlobalCacheSelfTest() {
+        int preferredSlot = activeSlot;
+        refresh_device_sessions();
+        refreshAllDeviceCaches(preferredSlot);
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            DeviceUiState^ state = deviceUiStates[i];
+            if (!device || !device->connected || !state->hasDeviceInfo ||
+                String::IsNullOrWhiteSpace(state->deviceName) ||
+                String::IsNullOrWhiteSpace(state->macAddress))
+                return false;
+        }
+        this->Show();
+        Application::DoEvents();
+        refreshDeviceStatusUi();
+        Application::DoEvents();
+        System::Drawing::Size stableClientSize = this->ClientSize;
+        System::Drawing::Size stableDeviceStripSize = deviceStripPanel->Size;
+        System::Drawing::SizeF stableAutoScaleDimensions = this->AutoScaleDimensions;
+        bool slotSwitchStable = true;
+        for (int i = 0; i < 4; ++i) {
+            selectDeviceSlot(i);
+            Application::DoEvents();
+            if (this->ClientSize != stableClientSize ||
+                deviceStripPanel->Size != stableDeviceStripSize ||
+                this->AutoScaleDimensions != stableAutoScaleDimensions) {
+                slotSwitchStable = false;
+                break;
+            }
+        }
+        bool compact = this->ClientSize.Width <= 1200 && this->ClientSize.Height <= 1100 &&
+            deviceStripPanel->Right <= this->ClientSize.Width &&
+            taskOverviewPanel->Top - this->grpBox_Color->Bottom <= 20 &&
+            this->toolStrip1->Top - taskOverviewPanel->Bottom <= 20 && slotSwitchStable;
+        this->Hide();
+        return compact;
+    }
+
+    private: System::Void deviceSlot_Click(System::Object^ sender, System::EventArgs^ e) {
+        if (handler_close != 0) {
+            MessageBox::Show(L"This controller is in a non-interruptible restore operation.",
+                L"Operation in progress", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
+        Button^ button = safe_cast<Button^>(sender);
+        selectDeviceSlot(safe_cast<int>(button->Tag));
+    }
+
+    private: System::Void identifyDevice_Click(System::Object^ sender, System::EventArgs^ e) {
+        ToolStripMenuItem^ item = safe_cast<ToolStripMenuItem^>(sender);
+        int slot = safe_cast<int>(item->Tag);
+        device_context *device = get_device_slot(slot);
+        if (!device || !device->connected)
+            return;
+        if (device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy and cannot run the identify vibration.",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
+        device_context *previous = current_device_context();
+        set_thread_device_context(device);
+        send_rumble();
+        set_thread_device_context(previous);
+    }
+
+    private: System::Void renameDevice_Click(System::Object^ sender, System::EventArgs^ e) {
+        ToolStripMenuItem^ item = safe_cast<ToolStripMenuItem^>(sender);
+        int slot = safe_cast<int>(item->Tag);
+        Form^ dialog = gcnew Form();
+        dialog->Text = L"Rename device slot";
+        dialog->FormBorderStyle = System::Windows::Forms::FormBorderStyle::FixedDialog;
+        dialog->StartPosition = FormStartPosition::CenterParent;
+        dialog->ClientSize = System::Drawing::Size(320, 92);
+        dialog->MinimizeBox = false;
+        dialog->MaximizeBox = false;
+
+        TextBox^ nameInput = gcnew TextBox();
+        nameInput->Location = Point(12, 12);
+        nameInput->Size = System::Drawing::Size(296, 25);
+        nameInput->MaxLength = 24;
+        nameInput->Text = deviceUiStates[slot]->customName;
+        Button^ okButton = gcnew Button();
+        okButton->Text = L"OK";
+        okButton->DialogResult = System::Windows::Forms::DialogResult::OK;
+        okButton->Location = Point(152, 51);
+        Button^ cancelButton = gcnew Button();
+        cancelButton->Text = L"Cancel";
+        cancelButton->DialogResult = System::Windows::Forms::DialogResult::Cancel;
+        cancelButton->Location = Point(233, 51);
+        dialog->Controls->Add(nameInput);
+        dialog->Controls->Add(okButton);
+        dialog->Controls->Add(cancelButton);
+        dialog->AcceptButton = okButton;
+        dialog->CancelButton = cancelButton;
+        if (dialog->ShowDialog(this) == System::Windows::Forms::DialogResult::OK) {
+            deviceUiStates[slot]->customName = nameInput->Text->Trim();
+            refreshDeviceStatusUi();
+        }
+        delete dialog;
+    }
+
+    private: System::Void refreshDeviceStatusUi() {
+        int runningTasks = 0;
+        int taskRowIndex = 0;
+        unsigned long long now = GetTickCount64();
+
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            Button^ slotButton = deviceSlotButtons[i];
+            if (!device) {
+                slotButton->Text = String::Format(L"{0}  AVAILABLE\r\nWaiting for controller", i + 1);
+                slotButton->Enabled = true;
+            }
+            else {
+                String^ identity = deviceUiStates[i]->macAddress;
+                if (String::IsNullOrEmpty(identity) && !device->serial.empty())
+                    identity = gcnew String(device->serial.c_str());
+                if (String::IsNullOrEmpty(identity))
+                    identity = L"Unknown ID";
+                if (identity->Length > 8)
+                    identity = identity->Substring(identity->Length - 8);
+                String^ bodyColorText = deviceUiStates[i]->bodyColor.IsEmpty
+                    ? L""
+                    : String::Format(L"#{0:X2}{1:X2}{2:X2}",
+                        deviceUiStates[i]->bodyColor.R, deviceUiStates[i]->bodyColor.G,
+                        deviceUiStates[i]->bodyColor.B);
+                String^ batteryText = deviceUiStates[i]->batteryText;
+                if (!String::IsNullOrWhiteSpace(batteryText) && batteryText->Contains(L"-"))
+                    batteryText = batteryText->Substring(batteryText->LastIndexOf(L'-') + 1)->Trim();
+                if (String::IsNullOrWhiteSpace(batteryText))
+                    batteryText = L"--";
+
+                String^ status = device->connected ? L"Ready" : L"Disconnected";
+                int task = device->task_kind;
+                if (task != DEVICE_TASK_NONE) {
+                    int progress = device->task_progress.load();
+                    status = progress > 0
+                        ? String::Format(L"{0}  {1}%", taskTypeName(task), progress)
+                        : taskTypeName(task) + L"  running";
+                }
+                else if (device->task_result == 1)
+                    status = L"Task completed";
+                else if (device->task_result == 2)
+                    status = L"Task stopped";
+                else if (device->task_result == 3)
+                    status = L"Task failed";
+                if (i == activeSlot)
+                    status = L"CURRENT  |  " + status;
+
+                String^ displayName = String::IsNullOrWhiteSpace(deviceUiStates[i]->customName)
+                    ? deviceTypeName(device->device_type)
+                    : deviceUiStates[i]->customName;
+                slotButton->Text = String::Format(L"{0}  {1}  {2}\r\n{3}  {4}\r\n{5}",
+                    i + 1, displayName, batteryText, identity, bodyColorText, status);
+                slotButton->Enabled = true;
+            }
+
+            bool selected = i == activeSlot;
+            slotButton->FlatAppearance->BorderSize = selected ? 2 : 1;
+            slotButton->FlatAppearance->BorderColor = selected
+                ? Color::FromArgb(69, 220, 180) : Color::FromArgb(82, 88, 94);
+            slotButton->BackColor = selected ? Color::FromArgb(53, 61, 66) : Color::FromArgb(43, 47, 52);
+
+            if (device && device->task_kind != DEVICE_TASK_NONE) {
+                int task = device->task_kind;
+                unsigned long long elapsed = device->task_started_ms ? now - device->task_started_ms : 0;
+                String^ timing = L"elapsed " + formatTaskTime(elapsed);
+                if (device->task_total_ms > 0 && elapsed < device->task_total_ms)
+                    timing = L"remaining " + formatTaskTime(device->task_total_ms - elapsed);
+                String^ progressText = device->task_progress.load() > 0
+                    ? String::Format(L"{0}%", device->task_progress.load())
+                    : L"running";
+                String^ taskDeviceName = String::IsNullOrWhiteSpace(deviceUiStates[i]->customName)
+                    ? String::Format(L"Device {0}", i + 1)
+                    : String::Format(L"Device {0} ({1})", i + 1, deviceUiStates[i]->customName);
+                taskOverviewRows[taskRowIndex]->Tag = i;
+                taskOverviewRows[taskRowIndex]->Text = String::Format(
+                    L"{0}  |  {1}  |  {2}  |  {3}",
+                    taskDeviceName, taskTypeName(task), progressText, timing);
+                taskOverviewRows[taskRowIndex]->Visible = true;
+                taskRowIndex++;
+                runningTasks++;
+            }
+        }
+
+        for (int i = taskRowIndex; i < 4; ++i)
+            taskOverviewRows[i]->Visible = false;
+        taskOverviewTitle->Text = runningTasks == 0
+            ? L"No running tasks"
+            : String::Format(L"Running tasks  {0}", runningTasks);
+        updateCompactLayout(runningTasks);
+    }
+
+    private: System::Void taskOverviewTimer_Tick(System::Object^ sender, System::EventArgs^ e) {
+        if (shuttingDown)
+            return;
+        refreshDeviceStatusUi();
+        if (activeSlot >= 0) {
+            device_context *device = get_device_slot(activeSlot);
+            Image^ latestIrImage = deviceUiStates[activeSlot]->irImage;
+            if (latestIrImage && this->pictureBoxIR->Image != latestIrImage) {
+                Image^ previousImage = this->pictureBoxIR->Image;
+                this->pictureBoxIR->Image = latestIrImage;
+                this->pictureBoxIR->ClientSize = System::Drawing::Size(240, 320);
+                bool cachedImage = false;
+                for (int i = 0; i < 4; ++i) {
+                    if (deviceUiStates[i]->irImage == previousImage) {
+                        cachedImage = true;
+                        break;
+                    }
+                }
+                if (previousImage && !cachedImage)
+                    delete previousImage;
+            }
+            if (device && device->task_kind == DEVICE_TASK_RUMBLE) {
+                this->btn_vibPlay->Text = device->cancel_requested ? L"Stopping..." : L"Stop";
+                this->btn_vibPlay->Enabled = !device->cancel_requested;
+            }
+            else if (device && option_is_on == 4) {
+                this->btn_vibPlay->Text = L"Play";
+                this->btn_vibPlay->Enabled = vib_file_type != 0;
+                this->btn_loadVib->Enabled = true;
+                this->groupBox_vib_eq->Enabled = vib_file_type != 1;
+            }
+            if (device && device->task_kind == DEVICE_TASK_SPI_BACKUP) {
+                this->label_progress->Text = String::Format(L"{0}%", device->task_progress.load());
+                this->btn_spiCancel->Enabled = !device->cancel_requested;
+            }
+            if (device && device->task_kind == DEVICE_TASK_BUTTON_TEST) {
+                this->btn_runBtnTest->Text = device->cancel_requested ? L"Stopping..." : L"Turn off";
+                this->btn_runBtnTest->Enabled = !device->cancel_requested;
+            }
+            else if (device && option_is_on == 5) {
+                this->btn_runBtnTest->Text = L"Turn on";
+                this->btn_runBtnTest->Enabled = true;
+            }
+            if (device && device->task_kind == DEVICE_TASK_NFC) {
+                this->btn_NFC->Text = device->cancel_requested ? L"Stopping..." : L"Stop";
+                this->btn_NFC->Enabled = !device->cancel_requested;
+            }
+            else if (device && option_is_on == 5) {
+                this->btn_NFC->Text = L"Scan";
+                this->btn_NFC->Enabled = true;
+            }
+            if (device && device->task_kind == DEVICE_TASK_IR) {
+                this->btn_getIRStream->Text = device->cancel_requested
+                    ? L"Stopping..."
+                    : (device->enable_ir_video_photo_state ? L"Stop" : L"Cancel");
+                this->btn_getIRStream->Enabled = !device->cancel_requested;
+                this->btn_getIRImage->Enabled = false;
+                this->grpBox_IRRes->Enabled = false;
+                this->btn_IRConfigLive->Enabled = device->enable_ir_video_photo_state && !device->cancel_requested;
+            }
+            else if (device && option_is_on == 6) {
+                this->btn_getIRStream->Text = L"Stream";
+                this->btn_getIRStream->Enabled = true;
+                this->btn_getIRImage->Enabled = true;
+                this->grpBox_IRRes->Enabled = true;
+                this->btn_IRConfigLive->Enabled = false;
+            }
+        }
+    }
+
+    private: System::Void taskOverviewRow_LinkClicked(System::Object^ sender, LinkLabelLinkClickedEventArgs^ e) {
+        LinkLabel^ row = safe_cast<LinkLabel^>(sender);
+        int slot = safe_cast<int>(row->Tag);
+        selectDeviceSlot(slot);
+        device_context *device = get_device_slot(slot);
+        if (!device)
+            return;
+        if (device->task_kind == DEVICE_TASK_RUMBLE) {
+            reset_window_option(false);
+            this->Controls->Add(this->grpBox_VibPlayer);
+            option_is_on = 4;
+        }
+        else if (device->task_kind == DEVICE_TASK_SPI_BACKUP) {
+            reset_window_option(false);
+            this->grpBox_Color->Visible = false;
+            this->grpBox_SPI->Visible = true;
+        }
+        else if (device->task_kind == DEVICE_TASK_BUTTON_TEST) {
+            reset_window_option(false);
+            this->Controls->Add(this->grpBox_ButtonTest);
+            this->Controls->Add(this->grpBox_StickCal);
+            this->Controls->Add(this->grpBox_dev_param);
+            this->Controls->Add(this->grpBox_accGyroCal);
+            option_is_on = 5;
+        }
+        else if (device->task_kind == DEVICE_TASK_NFC) {
+            reset_window_option(false);
+            this->Controls->Add(this->grpBox_ButtonTest);
+            this->Controls->Add(this->grpBox_nfc);
+            option_is_on = 5;
+        }
+        else if (device->task_kind == DEVICE_TASK_IR) {
+            reset_window_option(false);
+            this->Controls->Add(this->grpBox_IR);
+            this->Controls->Add(this->grpBox_IRSettings);
+            this->grpBox_IRSettings->BringToFront();
+            option_is_on = 6;
+        }
+    }
+
+    private: System::Void rumbleTaskWorker(System::Object^ requestObject) {
+        RumbleTaskRequest^ request = safe_cast<RumbleTaskRequest^>(requestObject);
+        device_context *device = static_cast<device_context *>(request->nativeDevice.ToPointer());
+        set_thread_device_context(device);
+        int result = 1;
+        try {
+            pin_ptr<byte> loaded = &request->loadedFile[0];
+            pin_ptr<byte> converted = &request->convertedFile[0];
+            result = play_hd_rumble_file(request->fileType, (u16)request->sampleRate, request->samples,
+                request->loopStart, request->loopEnd, request->loopWait, request->loopTimes,
+                loaded, converted);
+        }
+        catch (...) {
+            result = 1;
+        }
+        device->task_result = result == 0 ? 1 : (result == 2 ? 2 : 3);
+        if (result == 0)
+            device->task_progress = 100;
+        device->task_kind = DEVICE_TASK_NONE;
+        device->task_total_ms = 0;
+        set_thread_device_context(nullptr);
+    }
+
+    private: System::Void spiBackupTaskWorker(System::Object^ requestObject) {
+        SpiBackupTaskRequest^ request = safe_cast<SpiBackupTaskRequest^>(requestObject);
+        device_context *device = static_cast<device_context *>(request->nativeDevice.ToPointer());
+        set_thread_device_context(device);
+        int result = 1;
+        String^ partialPath = request->fileName + L".partial";
+        try {
+            msclr::interop::marshal_context context;
+            result = dump_spi(context.marshal_as<std::string>(partialPath).c_str());
+            if (result == 0 && !cancel_spi_dump) {
+                FileInfo^ partialInfo = gcnew FileInfo(partialPath);
+                if (!partialInfo->Exists || partialInfo->Length != 524288) {
+                    result = 1;
+                }
+                else {
+                    if (File::Exists(request->fileName))
+                        File::Delete(request->fileName);
+                    File::Move(partialPath, request->fileName);
+                    writeBackupChecksum(request->fileName);
+                    send_rumble();
+                }
+            }
+        }
+        catch (...) {
+            result = 1;
+        }
+        if (cancel_spi_dump)
+            device->task_result = 2;
+        else
+            device->task_result = result == 0 ? 1 : 3;
+        if (result == 0 && !cancel_spi_dump)
+            device->task_progress = 100;
+        device->task_kind = DEVICE_TASK_NONE;
+        device->task_total_ms = 0;
+        set_thread_device_context(nullptr);
+    }
+
+    private: Control^ findDeviceControl(String^ controlName) {
+        for each (Control^ root in deviceStateRoots()) {
+            if (root->Name == controlName)
+                return root;
+            array<Control^>^ matches = root->Controls->Find(controlName, true);
+            if (matches->Length > 0)
+                return matches[0];
+        }
+        return nullptr;
+    }
+
+    public: System::Void setSessionControlText(int slot, String^ controlName, String^ value, bool append) {
+        if (this->InvokeRequired) {
+            this->BeginInvoke(gcnew SessionControlTextDelegate(this, &FormJoy::setSessionControlText),
+                gcnew array<Object^> { slot, controlName, value, append });
+            return;
+        }
+        if (slot < 0 || slot >= 4)
+            return;
+
+        DeviceUiState^ state = deviceUiStates[slot];
+        Object^ oldValue;
+        String^ combined = value;
+        if (append && state->controlValues->TryGetValue(controlName, oldValue))
+            combined = safe_cast<String^>(oldValue) + value;
+        state->controlValues[controlName] = combined;
+
+        if (slot == activeSlot) {
+            Control^ control = findDeviceControl(controlName);
+            if (control)
+                control->Text = combined;
+        }
+    }
+
+    public: System::Void setSessionIRImage(int slot, Image^ image) {
+        if (slot < 0 || slot >= 4)
+            return;
+        Image^ previousImage = deviceUiStates[slot]->irImage;
+        deviceUiStates[slot]->irImage = image;
+        if (previousImage && slot != activeSlot)
+            delete previousImage;
+    }
+
+    private: System::Void genericDeviceTaskWorker(System::Object^ requestObject) {
+        DeviceTaskRequest^ request = safe_cast<DeviceTaskRequest^>(requestObject);
+        device_context *device = static_cast<device_context *>(request->nativeDevice.ToPointer());
+        set_thread_device_context(device);
+        int result = 1;
+        try {
+            if (request->taskKind == DEVICE_TASK_BUTTON_TEST)
+                result = button_test();
+            else if (request->taskKind == DEVICE_TASK_NFC)
+                result = nfc_tag_info();
+        }
+        catch (...) {
+            result = 1;
+        }
+        if (request->taskKind == DEVICE_TASK_NFC) {
+            device->enable_nfc_scanning_state = false;
+            if (result > 0)
+                setSessionControlText(device->slot, L"txtBox_nfcUid",
+                    String::Format(L"NFC error {0}", result), false);
+        }
+        if (request->taskKind == DEVICE_TASK_BUTTON_TEST)
+            device->enable_button_test_state = false;
+        device->task_result = device->cancel_requested ? 2 : (result == 0 ? 1 : 3);
+        device->task_kind = DEVICE_TASK_NONE;
+        device->task_total_ms = 0;
+        set_thread_device_context(nullptr);
+    }
+
+    private: System::Void irTaskWorker(System::Object^ requestObject) {
+        IrTaskRequest^ request = safe_cast<IrTaskRequest^>(requestObject);
+        device_context *device = static_cast<device_context *>(request->nativeDevice.ToPointer());
+        ir_image_config *config = static_cast<ir_image_config *>(request->nativeConfig.ToPointer());
+        set_thread_device_context(device);
+        int result = 1;
+        try {
+            result = ir_sensor(*config);
+        }
+        catch (...) {
+            result = 1;
+        }
+        delete config;
+        device->enable_ir_video_photo_state = false;
+        device->task_result = device->cancel_requested ? 2 : (result == 0 ? 1 : 3);
+        device->task_kind = DEVICE_TASK_NONE;
+        device->task_total_ms = 0;
+        if (result == 0)
+            setSessionControlText(device->slot, L"lbl_IRStatus",
+                request->photo ? L"Status: Photo saved" : L"Status: Stream stopped", false);
+        else
+            setSessionControlText(device->slot, L"lbl_IRStatus",
+                String::Format(L"Status: IR error {0}", result), false);
+        set_thread_device_context(nullptr);
+    }
+
     private: System::Void full_refresh(bool check_connection) {
+        if (!device_connection()) {
+            showNoDeviceSelected();
+            refreshDeviceStatusUi();
+            return;
+        }
         if (check_connection) {
             if (check_if_connected())
                 return;
@@ -4179,16 +5321,23 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
     private: System::Void btn_makeSPIBackup_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (device && device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) + L".",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
         if (check_if_connected())
             return;
-
-        this->menuStrip1->Enabled = false;
-        this->toolStrip1->Enabled = false;
 
         int do_backup = 0;
         unsigned char device_info[10];
         memset(device_info, 0, sizeof(device_info));
-        get_device_info(device_info);
+        if (get_device_info(device_info) != 0) {
+            MessageBox::Show(L"Could not read the selected controller identity. Backup was not started.",
+                L"Identity read failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
+        }
 
         String^ filename = L"spi_";
         if (handle_ok == 1)
@@ -4200,7 +5349,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
         filename += String::Format("{0:X2}{1:X2}{2:X2}{3:X2}{4:X2}{5:X2}",
             device_info[4], device_info[5], device_info[6], device_info[7], device_info[8], device_info[9]);
-        filename += L".bin";
+        filename += L"_" + DateTime::Now.ToString(L"yyyyMMdd_HHmmss") + L".bin";
 
         String^ path = Path::Combine(Path::GetDirectoryName(Application::ExecutablePath), filename);
         if (File::Exists(path))
@@ -4217,31 +5366,31 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
 
         if (do_backup) {
-            msclr::interop::marshal_context context;
-            handler_close = 1;
             this->grpBox_Color->Visible = false;
+            this->grpBox_SPI->Visible = true;
             reset_window_option(true);
-            Application::DoEvents();
             send_rumble();
             set_led_busy();
             cancel_spi_dump = false;
+            this->label_progress->Text = L"0%";
+            this->btn_spiCancel->Enabled = true;
 
-            int error = dump_spi((context.marshal_as<std::string>(filename)).c_str());
+            SpiBackupTaskRequest^ request = gcnew SpiBackupTaskRequest();
+            request->nativeDevice = IntPtr(device);
+            request->fileName = path;
+            device->cancel_requested = false;
+            device->task_progress = 0;
+            device->task_result = 0;
+            device->task_started_ms = GetTickCount64();
+            device->task_total_ms = 0;
+            device->task_kind = DEVICE_TASK_SPI_BACKUP;
 
-            this->grpBox_Color->Visible = true;
-            handler_close = 0;
-            if (!error && !cancel_spi_dump) {
-                send_rumble();
-                MessageBox::Show(L"Done dumping SPI!", L"SPI Dumping", MessageBoxButtons::OK, MessageBoxIcon::Asterisk);
-            }
-            else if (error && !cancel_spi_dump)
-                MessageBox::Show(L"Failed to dump the SPI chip!", L"SPI Dumping Failed!", MessageBoxButtons::OK, MessageBoxIcon::Stop);
-
+            Thread^ worker = gcnew Thread(gcnew ParameterizedThreadStart(this, &FormJoy::spiBackupTaskWorker));
+            worker->IsBackground = true;
+            worker->Name = String::Format(L"SPI Backup Device {0}", device->slot + 1);
+            deviceWorkers[device->slot] = worker;
+            worker->Start(request);
         }
-        this->menuStrip1->Enabled = true;
-        this->toolStrip1->Enabled = true;
-        update_battery();
-        update_temperature();
     }
 
     private: System::Void update_joycon_color(u8 r, u8 g, u8 b, u8 rb, u8 gb, u8 bb, u8 rgl, u8 ggl, u8 bgl, u8 rgr, u8 ggr, u8 bgr) {
@@ -4398,7 +5547,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
         // Draw image
         this->pictureBoxPreview->Image = dynamic_cast<Image^>(MyImage);
         this->pictureBoxPreview->ClientSize = System::Drawing::Size(312, 192);
-        this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
     }
 
     private: Bitmap^ drawLayeredImage(Bitmap^ baseImage, Bitmap^ layerImage) {
@@ -4547,28 +5695,48 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
     private: System::Void Form1_FormClosing(System::Object^  sender, FormClosingEventArgs^ e)
     {
-        //check if spi dumping in progress
-        if (handler_close == 1) {
-            if (MessageBox::Show(L"SPI dumping in process!\n\nDo you really want to exit?", L"Warning!",
-                MessageBoxButtons::YesNo, MessageBoxIcon::Stop) == System::Windows::Forms::DialogResult::Yes) {
-                Environment::Exit(0);
-            }
-            else {
+        if (handler_close == 2) {
+            MessageBox::Show(L"A full restore is still writing controller data. Wait for it to finish before exiting.",
+                L"Full restore in progress", MessageBoxButtons::OK, MessageBoxIcon::Warning);
+            e->Cancel = true;
+            return;
+        }
+        int runningTasks = 0;
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            if (device && device->task_kind != DEVICE_TASK_NONE)
+                runningTasks++;
+        }
+
+        if (handler_close != 0 || runningTasks > 0) {
+            String^ warning = handler_close == 1
+                    ? L"An SPI backup is still running."
+                    : String::Format(L"{0} controller task(s) are still running.", runningTasks);
+            if (MessageBox::Show(warning + L"\n\nStop the tasks and exit?", L"Tasks in progress",
+                MessageBoxButtons::YesNo, MessageBoxIcon::Warning) != System::Windows::Forms::DialogResult::Yes) {
                 e->Cancel = true;
+                return;
             }
         }
-        else if (handler_close == 2) {
-            if (MessageBox::Show(L"Full restore in process!\n\nDo you really want to exit?", L"Warning!",
-                MessageBoxButtons::YesNo, MessageBoxIcon::Stop) == System::Windows::Forms::DialogResult::Yes) {
-                Environment::Exit(0);
-            }
-            else {
-                e->Cancel = true;
-            }
+
+        shuttingDown = true;
+        if (taskOverviewTimer)
+            taskOverviewTimer->Stop();
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            if (!device)
+                continue;
+            device->cancel_requested = true;
+            device->enable_button_test_state = false;
+            device->enable_ir_video_photo_state = false;
+            device->enable_nfc_scanning_state = false;
+            device->cancel_spi_dump_state = true;
         }
-        else if (handler_close == 0) {
-            Environment::Exit(0);
+        for (int i = 0; i < 4; ++i) {
+            if (deviceWorkers && deviceWorkers[i] && deviceWorkers[i]->IsAlive)
+                deviceWorkers[i]->Join();
         }
+        e->Cancel = false;
     }
 
     private: System::Void aboutToolStripMenuItem_Click(System::Object^ sender, System::EventArgs^ e) {
@@ -4590,7 +5758,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->textBoxDbg_reply_cmd->Size = System::Drawing::Size(170, 45);
             this->textBoxDbg_reply->Size     = System::Drawing::Size(170, 69);
             option_is_on = 1;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         else
             reset_window_option(true);
@@ -4606,7 +5773,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
             reset_window_option(false);
             this->Controls->Add(this->grpBox_Restore);
             option_is_on = 2;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         else
             reset_window_option(true);
@@ -4618,7 +5784,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->Controls->Add(this->grpBox_ChangeSN);
             option_is_on = 3;
             this->textBox_chg_sn->Size = System::Drawing::Size(186, 25);
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         else
             reset_window_option(true);
@@ -4629,7 +5794,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
             reset_window_option(false);
             this->Controls->Add(this->grpBox_VibPlayer);
             option_is_on = 4;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         else
             reset_window_option(true);
@@ -4659,7 +5823,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
             this->btn_runBtnTest->Text = L"Turn on";
             option_is_on = 5;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         else {
             reset_window_option(true);
@@ -4675,7 +5838,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->grpBox_IRSettings->BringToFront();
             this->btn_getIRStream->Text = L"Stream";
             option_is_on = 6;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         else {
             reset_window_option(true);
@@ -4690,7 +5852,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->lbl_editStickDevHelp->Size = System::Drawing::Size(211, 46);
             this->grpBox_editCalModel->BringToFront();
             option_is_on = 7;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         else
             reset_window_option(true);
@@ -4701,9 +5862,12 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->toolStripBtn_refresh->Enabled    = false;
             this->toolStripBtn_Disconnect->Enabled = false;
         }
-        enable_button_test  = false;
-        enable_IRVideoPhoto = false;
-        enable_NFCScanning  = false;
+        device_context *device = current_device_context();
+        if (device && device->task_kind == DEVICE_TASK_NONE) {
+            enable_button_test  = false;
+            enable_IRVideoPhoto = false;
+            enable_NFCScanning  = false;
+        }
         this->Controls->Remove(this->grpBox_DebugCmd);
         this->Controls->Remove(this->grpBox_Restore);
         this->Controls->Remove(this->grpBox_ChangeSN);
@@ -4824,7 +5988,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
     private: System::Void btn_loadSPIBackup_Click(System::Object^  sender, System::EventArgs^  e) {
         bool validation_check = true;
         bool mac_check = true;
-        allow_full_restore = true;
+        bool integrity_check = false;
+        allow_full_restore = false;
+        validated_backup_hash = L"";
+        this->btn_restore->Enabled = false;
         bool ota_exists = true;
         //Bootloader, device type, FW DS1, FW DS2
         array<byte>^ validation_magic = { 
@@ -4862,6 +6029,9 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 
                 return;
             }
+            integrity_check = validateBackupChecksum(openFileDialog1->FileName, this->backup_spi);
+            if (integrity_check)
+                validated_backup_hash = calculateBytesSha256(this->backup_spi);
 
             if (handle_ok == 1)
                 str_dev_type = L"Joy-Con (L)";
@@ -4942,7 +6112,18 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
             unsigned char mac_addr[10];
             memset(mac_addr, 0, sizeof(mac_addr));
-            get_device_info(mac_addr);
+            if (get_device_info(mac_addr) != 0) {
+                MessageBox::Show(L"Could not read the selected controller identity. No restore operation was enabled.",
+                    L"Identity read failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                this->txtBox_fileLoaded->Text = L"No file loaded";
+                this->comboBox_rstOption->Visible = false;
+                this->btn_restore->Visible = false;
+                this->grpBox_RstUser->Visible = false;
+                this->lbl_rstDisclaimer->Visible = true;
+                allow_full_restore = false;
+                validated_backup_hash = L"";
+                return;
+            }
 
             for (int i = 4; i < 10; i++) {
                 if (mac_addr[i] != this->backup_spi[0x1A - i + 4]) {
@@ -4982,6 +6163,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 this->btn_restore->Visible = true;
                 this->btn_restore->Enabled = true;
                 this->lbl_rstDisclaimer->Visible = false;
+                allow_full_restore = integrity_check;
             }
         }
     }
@@ -5009,6 +6191,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
         this->grpBox_RstUser->Visible = false;
         this->lbl_rstDesc->Visible = false;
         this->btn_restore->Text = L"Restore";
+        this->btn_restore->Enabled = true;
         this->lbl_rstDesc->Text = L"This allows for the device colors to be restored from the loaded backup.\n\n"+
             L"For more options click on the list above.";
 
@@ -5065,7 +6248,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->lbl_rstDesc->Visible = true;
             this->lbl_rstDesc->Text = L"This restores the Factory and User configuration.\n\n" +
                 L"To preserve factory configuration from accidental overwrite, " +
-                L"the full restore is disabled if the backup does not match your device.";
+                L"the full restore requires a same-device backup with a valid SHA-256 checksum.";
             if (!allow_full_restore)
                 this->btn_restore->Enabled = false;
         }
@@ -5076,6 +6259,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
             return;
         this->menuStrip1->Enabled = false;
         this->toolStrip1->Enabled = false;
+        this->deviceStripPanel->Enabled = false;
+        this->taskOverviewPanel->Enabled = false;
         set_led_busy();
         int error = 0;
         if (this->comboBox_rstOption->SelectedIndex == 0) {
@@ -5100,7 +6285,12 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
         }
         else if (this->comboBox_rstOption->SelectedIndex == 1) {
-            if (MessageBox::Show(L"The serial number will be restored with the backup values!\n\nAre you sure you want to continue?",
+            if (!loadedBackupMatchesCurrentController() || !loadedBackupHasValidChecksum()) {
+                MessageBox::Show(L"Serial-number restore requires a verified backup of this exact controller.",
+                    L"Safety check failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                error = 1;
+            }
+            else if (MessageBox::Show(L"The serial number will be restored with the backup values!\n\nAre you sure you want to continue?",
                 L"Warning!", MessageBoxButtons::YesNo, MessageBoxIcon::Warning) == System::Windows::Forms::DialogResult::Yes)
             {
                 unsigned char sn[0x10];
@@ -5128,10 +6318,19 @@ public ref class FormJoy : public System::Windows::Forms::Form
             }
         }
         else if (this->comboBox_rstOption->SelectedIndex == 2) {
-            if (MessageBox::Show(L"The selected user calibration will be restored from the backup!\n\n" +
+            if (!loadedBackupMatchesCurrentController() || !loadedBackupHasValidChecksum()) {
+                MessageBox::Show(L"Calibration restore requires a verified backup of this exact controller.",
+                    L"Safety check failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                error = 1;
+            }
+            else if (MessageBox::Show(L"The selected user calibration will be restored from the backup!\n\n" +
                 L"Are you sure you want to continue?", L"Warning!",
                 MessageBoxButtons::YesNo, MessageBoxIcon::Warning) == System::Windows::Forms::DialogResult::Yes)
             {
+                calibration_read_valid = false;
+                calibration_read_mac = L"";
+                this->btn_writeStickParams->Enabled = false;
+                this->btn_writeUserCal->Enabled = false;
                 unsigned char l_stick[0xB];
                 memset(l_stick, 0, 0xB);
                 unsigned char r_stick[0xB];
@@ -5169,6 +6368,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
             if (MessageBox::Show(L"The selected user calibration will be factory resetted!\n\nAre you sure you want to continue?",
                 L"Warning!", MessageBoxButtons::YesNo, MessageBoxIcon::Warning) == System::Windows::Forms::DialogResult::Yes)
             {
+                calibration_read_valid = false;
+                calibration_read_mac = L"";
+                this->btn_writeStickParams->Enabled = false;
+                this->btn_writeUserCal->Enabled = false;
                 unsigned char l_stick[0xB];
                 memset(l_stick, 0xFF, 0xB);
                 unsigned char r_stick[0xB];
@@ -5194,11 +6397,28 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
         }
         else if (this->comboBox_rstOption->SelectedIndex == 4) {
-            if (MessageBox::Show(L"This will do a full restore of the Factory configuration and User calibration!\n\n" +
+            bool identity_matches = loadedBackupMatchesCurrentController() && allow_full_restore &&
+                loadedBackupHasValidChecksum();
+            if (!identity_matches) {
+                MessageBox::Show(L"Full Restore blocked: the verified backup identity no longer matches the selected controller.",
+                    L"Safety check failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                error = 1;
+            }
+            else if (MessageBox::Show(L"This will do a full restore of the Factory configuration and User calibration!\n\n" +
                 L"Are you sure you want to continue?",
                 L"Warning!", MessageBoxButtons::YesNo, MessageBoxIcon::Warning) == System::Windows::Forms::DialogResult::Yes)
             {
                 handler_close = 2;
+                calibration_read_valid = false;
+                calibration_read_mac = L"";
+                this->btn_writeStickParams->Enabled = false;
+                this->btn_writeUserCal->Enabled = false;
+                device_context *restoreDevice = current_device_context();
+                restoreDevice->task_kind = DEVICE_TASK_RESTORE;
+                restoreDevice->task_progress = 0;
+                restoreDevice->task_result = 0;
+                restoreDevice->task_started_ms = GetTickCount64();
+                restoreDevice->task_total_ms = 0;
                 this->btn_loadSPIBackup->Enabled = false;
                 this->btn_restore->Enabled = false;
                 this->grpBox_Color->Visible = false;
@@ -5209,6 +6429,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
                 // Factory Configuration Sector 0x6000
                 for (int i = 0x00; i < 0x1000; i = i + 0x10) {
+                    restoreDevice->task_progress = (i * 50) / 0x1000;
                     memset(full_restore_data, 0, 0x10);
                     for (int j = 0; j < 0x10; j++)
                         full_restore_data[j] = this->backup_spi[0x6000 + i + j];
@@ -5224,6 +6445,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 }
                 // User Calibration Sector 0x8000
                 for (int i = 0x00; i < 0x1000; i = i + 0x10) {
+                    restoreDevice->task_progress = 50 + (i * 50) / 0x1000;
                     memset(full_restore_data, 0, 0x10);
                     for (int j = 0; j < 0x10; j++)
                         full_restore_data[j] = this->backup_spi[0x8000 + i + j];
@@ -5248,32 +6470,38 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 Application::DoEvents();
 
                 if (error == 0) {
+                    restoreDevice->task_progress = 100;
                     // Set shipment
-                    unsigned char custom_cmd[7];
-                    memset(custom_cmd, 0, 7);
+                    unsigned char custom_cmd[44];
+                    memset(custom_cmd, 0, sizeof(custom_cmd));
                     custom_cmd[0] = 0x01;
                     custom_cmd[5] = 0x08;
                     custom_cmd[6] = 0x01;
-                    send_custom_command(custom_cmd);
+                    error = send_internal_command(custom_cmd);
                     // Clear pairing info
-                    memset(custom_cmd, 0, 7);
+                    memset(custom_cmd, 0, sizeof(custom_cmd));
                     custom_cmd[0] = 0x01;
                     custom_cmd[5] = 0x07;
-                    send_custom_command(custom_cmd);
+                    if (error == 0)
+                        error = send_internal_command(custom_cmd);
                     // Reboot controller and go into pairing mode
-                    memset(custom_cmd, 0, 7);
+                    memset(custom_cmd, 0, sizeof(custom_cmd));
                     custom_cmd[0] = 0x01;
                     custom_cmd[5] = 0x06;
                     custom_cmd[6] = 0x02;
-                    send_custom_command(custom_cmd);
+                    if (error == 0)
+                        error = send_internal_command(custom_cmd);
 
-                    send_rumble();
-
-                    MessageBox::Show(L"The full restore was completed!\nThe controller was rebooted and it is now in pairing mode!\n\n" +
-                        L"Exit Joy-Con Toolkit and pair with Switch or PC again.", L"Full Restore Finished!",
-                        MessageBoxButtons::OK, MessageBoxIcon::Warning);
-                    handler_close = 0;
+                    if (error == 0) {
+                        MessageBox::Show(L"The full restore was completed!\nThe controller was rebooted and it is now in pairing mode!\n\n" +
+                            L"Exit Joy-Con Toolkit and pair with Switch or PC again.", L"Full Restore Finished!",
+                            MessageBoxButtons::OK, MessageBoxIcon::Warning);
+                    }
                 }
+                restoreDevice->task_result = error == 0 ? 1 : 3;
+                restoreDevice->task_kind = DEVICE_TASK_NONE;
+                restoreDevice->task_total_ms = 0;
+                handler_close = 0;
                 this->grpBox_Color->Visible = true;
                 this->btn_loadSPIBackup->Enabled = true;
                 this->btn_restore->Enabled = true;
@@ -5292,6 +6520,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
         this->menuStrip1->Enabled = true;
         this->toolStrip1->Enabled = true;
+        this->deviceStripPanel->Enabled = true;
+        this->taskOverviewPanel->Enabled = true;
     }
 
     private: System::Void textBoxDbg_subcmd_Validating(System::Object^ sender, CancelEventArgs^ e)
@@ -5349,7 +6579,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         TextBox^ test = (TextBox^)sender;
         bool cancel = false;
         int number = -1;
-        if (Int32::TryParse(test->Text, NumberStyles::Number, CultureInfo::InvariantCulture, number))
+        if (Int32::TryParse(test->Text, NumberStyles::Integer, CultureInfo::InvariantCulture, number) &&
+            number >= 0 && number <= 999)
         {
             cancel = false;
         }
@@ -5366,6 +6597,16 @@ public ref class FormJoy : public System::Windows::Forms::Form
     {
         TextBox^ test = (TextBox^)sender;
         this->errorProvider2->SetError(test, String::Empty);
+        int loops = 0;
+        if ((vib_file_type == 3 || vib_file_type == 4) &&
+            Int32::TryParse(test->Text, NumberStyles::Integer, CultureInfo::InvariantCulture, loops)) {
+            unsigned long long totalSamples = vib_loop_start +
+                (unsigned long long)(vib_loop_end - vib_loop_start) * (1 + loops) +
+                (vib_samples - vib_loop_end) +
+                (unsigned long long)vib_loop_wait * (1 + loops);
+            this->label_samples->Text = String::Format(L"Samples: {0}  |  Total: {1}",
+                vib_samples, formatTaskTime(totalSamples * vib_sample_rate));
+        }
     }
 
     private: System::Void textBoxDbg_SubcmdArg_Validating(System::Object^ sender, CancelEventArgs^ e)
@@ -5460,7 +6701,11 @@ public ref class FormJoy : public System::Windows::Forms::Form
                     memset(sn_backup, 0x00, sizeof(sn_backup));
                     
                     //Check if sn is original
-                    get_spi_data(0x6000, 0x10, spi_sn);
+                    if (get_spi_data(0x6000, 0x10, spi_sn) != 0) {
+                        MessageBox::Show(L"Could not read the current serial number. No data was written.",
+                            L"Read failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                        return;
+                    }
                     for (int i = 0; i < 3; i++) {
                         if (spi_sn[i] != sn_magic[i]) {
                             sn_ok = 0;
@@ -5468,9 +6713,18 @@ public ref class FormJoy : public System::Windows::Forms::Form
                         }
                     }
                     //Check if already made
-                    get_spi_data(0xF000, 0x1, sn_backup);
+                    if (get_spi_data(0xF000, 0x1, sn_backup) != 0) {
+                        MessageBox::Show(L"Could not read the serial-number backup area. No data was written.",
+                            L"Read failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                        return;
+                    }
                     if (sn_ok && sn_backup[0] == 0xFF)
                         error = write_spi_data(0xF000, 0x10, spi_sn);
+                    if (error != 0) {
+                        MessageBox::Show(L"Could not verify the serial-number backup. The current serial number was not changed.",
+                            L"Backup failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                        return;
+                    }
                     Sleep(100);
                     array<Char>^ mn_str_sn = this->textBox_chg_sn->Text->ToCharArray();
                     unsigned char sn[32];
@@ -5517,7 +6771,11 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 memset(spi_sn, 0x11, sizeof(spi_sn));
 
                 //Check if there is an SN backup
-                get_spi_data(0xF000, 0x10, spi_sn);
+                if (get_spi_data(0xF000, 0x10, spi_sn) != 0) {
+                    MessageBox::Show(L"Could not read the serial-number backup. No data was written.",
+                        L"Read failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                    return;
+                }
                 Sleep(100);
                 if (spi_sn[0] != 0x00) {
                         sn_ok = 0;
@@ -5605,6 +6863,55 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->vib_file_converted = ms->ToArray();
             fileStream->Close();
 
+            bool valid_rumble_file = false;
+            int file_length = this->vib_loaded_file->Length;
+            if (file_length >= 10 && this->vib_loaded_file[0] == file_magic[0] &&
+                this->vib_loaded_file[1] == file_magic[1] &&
+                this->vib_loaded_file[2] == file_magic[2] &&
+                this->vib_loaded_file[3] == file_magic[3]) {
+                u16 rate = (this->vib_loaded_file[4] << 8) | this->vib_loaded_file[5];
+                u32 samples = readBigEndian32(this->vib_loaded_file, 6);
+                valid_rumble_file = rate > 0 && samples > 0 &&
+                    0x0AULL + (u64)samples * 4ULL <= (u64)file_length;
+            }
+            else if (file_length >= 12 && this->vib_loaded_file[4] == file_magic[6]) {
+                u16 frequency = this->vib_loaded_file[6] | (this->vib_loaded_file[7] << 8);
+                int header_size = 0;
+                u32 data_size = 0;
+                u32 loop_start = 0;
+                u32 loop_end = 0;
+                if (this->vib_loaded_file[0] == file_magic[4]) {
+                    header_size = 0x0C;
+                    data_size = readLittleEndian32(this->vib_loaded_file, 0x08);
+                }
+                else if (this->vib_loaded_file[0] == file_magic[5] && file_length >= 0x14) {
+                    header_size = 0x14;
+                    data_size = readLittleEndian32(this->vib_loaded_file, 0x10);
+                    loop_start = readLittleEndian32(this->vib_loaded_file, 0x08);
+                    loop_end = readLittleEndian32(this->vib_loaded_file, 0x0C);
+                }
+                else if (this->vib_loaded_file[0] == file_magic[7] && file_length >= 0x18) {
+                    header_size = 0x18;
+                    data_size = readLittleEndian32(this->vib_loaded_file, 0x14);
+                    loop_start = readLittleEndian32(this->vib_loaded_file, 0x08);
+                    loop_end = readLittleEndian32(this->vib_loaded_file, 0x0C);
+                }
+                u32 samples = data_size / 4;
+                bool loop_valid = header_size <= 0x0C || loop_start <= loop_end && loop_end <= samples;
+                valid_rumble_file = header_size > 0 && frequency > 0 && frequency <= 1000 &&
+                    data_size > 0 && (data_size % 4) == 0 && loop_valid &&
+                    (u64)header_size + data_size <= (u64)file_length;
+            }
+            if (!valid_rumble_file) {
+                vib_file_type = 0;
+                this->label_vib_loaded->Text = L"Type: Invalid or truncated file";
+                this->btn_vibPlay->Enabled = false;
+                this->groupBox_vib_eq->Visible = false;
+                MessageBox::Show(L"The HD Rumble file header, timing, sample data, or loop range is invalid.",
+                    L"Invalid vibration file", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+                return;
+            }
+
             //check for vib_file_type
             if (this->vib_loaded_file[0] == file_magic[0]) {
                 for (int i = 1; i < 4; i++) {
@@ -5689,8 +6996,25 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
     private: System::Void btn_vibPlay_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (device && device->task_kind == DEVICE_TASK_RUMBLE) {
+            device->cancel_requested = true;
+            this->btn_vibPlay->Text = L"Stopping...";
+            this->btn_vibPlay->Enabled = false;
+            return;
+        }
+        if (device && device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) + L".",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
         if (check_if_connected())
             return;
+        if (!this->vib_loaded_file || !this->vib_file_converted || vib_file_type == 0) {
+            MessageBox::Show(L"Load a valid HD Rumble file first.", L"No vibration file",
+                MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
 
         int vib_loop_times = 0;
         if ((vib_file_type == 2 || vib_file_type == 3 || vib_file_type == 4) && !vib_converted) {
@@ -5751,22 +7075,54 @@ public ref class FormJoy : public System::Windows::Forms::Form
         ss_loops << std::dec << context.marshal_as<std::string>(this->textBox_vib_loop_times->Text);
         ss_loops >> vib_loop_times;
 
-        this->btn_vibPlay->Enabled     = false;
+        this->btn_vibPlay->Enabled     = true;
         this->btn_loadVib->Enabled     = false;
         this->groupBox_vib_eq->Enabled = false;
-        this->btn_vibPlay->Text = L"Playing...";
+        this->btn_vibPlay->Text = L"Stop";
 
+        saveActiveDeviceState();
+        RumbleTaskRequest^ request = gcnew RumbleTaskRequest();
+        request->nativeDevice = IntPtr(device);
+        request->loadedFile = safe_cast<array<byte>^>(this->vib_loaded_file->Clone());
+        request->convertedFile = safe_cast<array<byte>^>(this->vib_file_converted->Clone());
+        request->fileType = vib_file_type;
+        request->sampleRate = vib_sample_rate;
+        request->samples = vib_samples;
+        request->loopStart = vib_loop_start;
+        request->loopEnd = vib_loop_end;
+        request->loopWait = vib_loop_wait;
+        request->loopTimes = vib_loop_times;
 
-        play_hd_rumble_file(vib_file_type, vib_sample_rate, vib_samples, vib_loop_start, vib_loop_end, vib_loop_wait, vib_loop_times);
-
-        this->btn_vibPlay->Text = L"Play";
-        this->btn_vibPlay->Enabled = true;
-        this->btn_loadVib->Enabled = true;
-        if (vib_file_type == 2 || vib_file_type == 3 || vib_file_type == 4) {
-            this->groupBox_vib_eq->Enabled = true;
+        unsigned long long totalSamples = vib_samples;
+        if (vib_file_type == 3 || vib_file_type == 4) {
+            totalSamples = vib_loop_start +
+                (unsigned long long)(vib_loop_end - vib_loop_start) * (1 + vib_loop_times) +
+                (vib_samples - vib_loop_end) +
+                (unsigned long long)vib_loop_wait * (1 + vib_loop_times);
         }
-        update_battery();
-        update_temperature();
+        this->label_samples->Text = String::Format(L"Samples: {0}  |  Total: {1}",
+            vib_samples, formatTaskTime(totalSamples * vib_sample_rate));
+        if (totalSamples * vib_sample_rate > 30ULL * 60ULL * 1000ULL &&
+            MessageBox::Show(L"This playback will run for more than 30 minutes. Continue?",
+                L"Long playback", MessageBoxButtons::YesNo, MessageBoxIcon::Warning,
+                MessageBoxDefaultButton::Button2) != System::Windows::Forms::DialogResult::Yes) {
+            this->btn_vibPlay->Text = L"Play";
+            this->btn_loadVib->Enabled = true;
+            this->groupBox_vib_eq->Enabled = vib_file_type != 1;
+            return;
+        }
+        device->cancel_requested = false;
+        device->task_progress = 0;
+        device->task_result = 0;
+        device->task_started_ms = GetTickCount64();
+        device->task_total_ms = totalSamples * vib_sample_rate;
+        device->task_kind = DEVICE_TASK_RUMBLE;
+
+        Thread^ worker = gcnew Thread(gcnew ParameterizedThreadStart(this, &FormJoy::rumbleTaskWorker));
+        worker->IsBackground = true;
+        worker->Name = String::Format(L"HD Rumble Device {0}", device->slot + 1);
+        deviceWorkers[device->slot] = worker;
+        worker->Start(request);
 
     }
      
@@ -5791,26 +7147,55 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
     private: System::Void btn_runBtnTest_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (device && device->task_kind == DEVICE_TASK_BUTTON_TEST) {
+            device->cancel_requested = true;
+            enable_button_test = false;
+            this->btn_runBtnTest->Text = L"Stopping...";
+            this->btn_runBtnTest->Enabled = false;
+            return;
+        }
+        if (device && device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) + L".",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
         if (check_if_connected())
             return;
 
-        if (!enable_button_test) {
-            this->btn_runBtnTest->Text = L"Turn off";
-            enable_button_test = true;
-            button_test();
-        }
-        else {
-            this->btn_runBtnTest->Text = L"Turn on";
-            enable_button_test = false;
-        }
+        this->btn_runBtnTest->Text = L"Turn off";
+        enable_button_test = true;
+        device->cancel_requested = false;
+        device->task_progress = 0;
+        device->task_result = 0;
+        device->task_started_ms = GetTickCount64();
+        device->task_total_ms = 0;
+        device->task_kind = DEVICE_TASK_BUTTON_TEST;
+
+        DeviceTaskRequest^ request = gcnew DeviceTaskRequest();
+        request->nativeDevice = IntPtr(device);
+        request->taskKind = DEVICE_TASK_BUTTON_TEST;
+        Thread^ worker = gcnew Thread(gcnew ParameterizedThreadStart(this, &FormJoy::genericDeviceTaskWorker));
+        worker->IsBackground = true;
+        worker->Name = String::Format(L"Button Test Device {0}", device->slot + 1);
+        deviceWorkers[device->slot] = worker;
+        worker->Start(request);
 
     }
 
     private: System::Void btn_spiCancel_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (!device || device->task_kind != DEVICE_TASK_SPI_BACKUP)
+            return;
+        device->cancel_requested = true;
         cancel_spi_dump = true;
+        this->btn_spiCancel->Enabled = false;
+        this->label_progress->Text = L"Stopping...";
     }
 
     private: System::Void toolStripLabel_temp_Click(System::Object^  sender, System::EventArgs^  e) {
+        if (check_if_connected())
+            return;
         if (temp_celsius)
             temp_celsius = false;
         else
@@ -5820,21 +7205,48 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
     private: System::Void toolStripBtn_Disconnect_Click(System::Object^  sender, System::EventArgs^  e) {
-        unsigned char custom_cmd[7];
-        memset(custom_cmd, 0, 7);
+        device_context *device = current_device_context();
+        if (!device)
+            return;
+        if (device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"Stop the running task before disconnecting this controller.",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
+        unsigned char custom_cmd[44];
+        memset(custom_cmd, 0, sizeof(custom_cmd));
         custom_cmd[0] = 0x01;
         custom_cmd[5] = 0x06;
         custom_cmd[6] = 0x00;
-        send_custom_command(custom_cmd);
+        send_internal_command(custom_cmd);
+        if (device->hid_handle) {
+            hid_close(device->hid_handle);
+            device->hid_handle = nullptr;
+        }
+        device->connected = false;
+        device->initialized = false;
         this->toolStripBtn_Disconnect->Enabled = false;
         this->toolStripLabel_temp->Enabled     = false;
         this->toolStripLabel_batt->Enabled     = false;
         this->toolStripBtn_batt->Enabled       = false;
+        set_active_device_context(nullptr);
+        showNoDeviceSelected();
+        for (int i = 0; i < 4; ++i) {
+            device_context *candidate = get_device_slot(i);
+            if (candidate && candidate->connected) {
+                selectDeviceSlot(i);
+                break;
+            }
+        }
+        refreshDeviceStatusUi();
     }
 
 
     private: System::Void toolStripBtn_refresh_Click(System::Object^  sender, System::EventArgs^  e) {
-        full_refresh(true);
+        saveActiveDeviceState();
+        int preferredSlot = activeSlot;
+        refresh_device_sessions();
+        refreshAllDeviceCaches(preferredSlot);
     }
  
 
@@ -5863,8 +7275,11 @@ public ref class FormJoy : public System::Windows::Forms::Form
         JCColorPicker->m_cmd_OK->Click += gcnew System::EventHandler(this, &FormJoy::Color_Picker_OK);
 
         if (option_is_on == 5) {
-            enable_button_test = false;
-            enable_NFCScanning = false;
+            device_context *device = current_device_context();
+            if (device && device->task_kind == DEVICE_TASK_NONE) {
+                enable_button_test = false;
+                enable_NFCScanning = false;
+            }
             this->Controls->Remove(this->grpBox_dev_param);
             this->Controls->Remove(this->grpBox_StickCal);
             this->Controls->Remove(this->grpBox_accGyroCal);
@@ -5880,14 +7295,14 @@ public ref class FormJoy : public System::Windows::Forms::Form
         this->panel_filler->Size = System::Drawing::Size(3, JCColorPicker->ClientSize.Height);
         this->Controls->Add(JCColorPicker);
 
-        this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
-
         JCColorPicker->BringToFront();
         JCColorPicker->Padding = System::Windows::Forms::Padding(0, 0, 0, titleHeight);
         this->menuStrip1->BringToFront();
         this->toolStrip1->BringToFront();
         this->menuStrip1->Enabled = false;
         this->toolStrip1->Enabled = false;
+        this->deviceStripPanel->Enabled = false;
+        this->taskOverviewPanel->Enabled = false;
         this->menuStrip1->Refresh();
         this->toolStrip1->Refresh();
 
@@ -5919,10 +7334,11 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
             this->btn_runBtnTest->Text = L"Turn on";
             option_is_on = 5;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         this->menuStrip1->Enabled = true;
         this->toolStrip1->Enabled = true;
+        this->deviceStripPanel->Enabled = true;
+        this->taskOverviewPanel->Enabled = true;
         this->menuStrip1->Refresh();
         this->toolStrip1->Refresh();
     }
@@ -5930,6 +7346,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
     private: System::Void Color_Picker_OK(System::Object^  sender, System::EventArgs^  e) {
         this->panel_filler->Location = System::Drawing::Point(0, 0);
         this->panel_filler->Size = System::Drawing::Size(0, 0);
+        this->deviceStripPanel->Enabled = true;
+        this->taskOverviewPanel->Enabled = true;
         if (option_is_on == 5) {
             this->Controls->Add(this->grpBox_StickCal);
             this->Controls->Add(this->grpBox_dev_param);
@@ -5951,7 +7369,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
             this->btn_runBtnTest->Text = L"Turn on";
             option_is_on = 5;
-            this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         }
         if (!JCColorPicker->GripsColorValue) {
             this->jcBodyColor = JCColorPicker->PrimaryColor;
@@ -5990,7 +7407,6 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
 
     private: System::Void fixToolstripOverlap(System::Object^  sender, System::EventArgs^  e) {
-        this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
         System::Drawing::Rectangle screenRectangle = RectangleToScreen(this->ClientRectangle);
         int titleHeight = screenRectangle.Top - this->Top;
         
@@ -6091,14 +7507,12 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
  
     private: System::Int32 prepareSendIRConfig(bool startNewConfig) {
-        String^ error_msg;
         ir_image_config ir_new_config = {0};
         int res = 0;
 
         this->lbl_IRStatus->Text = "Status: Configuring";
-        Application::DoEvents();
 
-        // The IR camera lens has a FoV of 123�. The IR filter is a NIR 850nm wavelength pass filter.
+        // The IR camera lens has a FoV of 123째. The IR filter is a NIR 850nm wavelength pass filter.
 
         // Resolution config register and no of packets expected
         // The sensor supports a max of Binning [4 x 2] and max Skipping [4 x 4]
@@ -6136,11 +7550,11 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
         // Enable IR Leds. Only the following configurations are supported.
         if (this->chkBox_IRBrightLeds->Checked == true && this->chkBox_IRDimLeds->Checked == true)
-            ir_new_config.ir_leds = 0b000000; // Both Far/Narrow 75� and Near/Wide 130� Led groups are enabled.
+            ir_new_config.ir_leds = 0b000000; // Both Far/Narrow 75째 and Near/Wide 130째 Led groups are enabled.
         else if (this->chkBox_IRBrightLeds->Checked == true && this->chkBox_IRDimLeds->Checked == false)
-            ir_new_config.ir_leds = 0b100000; // Only Far/Narrow 75� Led group is enabled.
+            ir_new_config.ir_leds = 0b100000; // Only Far/Narrow 75째 Led group is enabled.
         else if (this->chkBox_IRBrightLeds->Checked == false && this->chkBox_IRDimLeds->Checked == true)
-            ir_new_config.ir_leds = 0b010000; // Only Near/Wide 130� Led group is enabled.
+            ir_new_config.ir_leds = 0b010000; // Only Near/Wide 130째 Led group is enabled.
         else if (this->chkBox_IRBrightLeds->Checked == false && this->chkBox_IRDimLeds->Checked == false)
             ir_new_config.ir_leds = 0b110000; // Both groups disabled
 
@@ -6167,6 +7581,20 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
         // Exposure time (Shutter speed) is in us. Valid values are 0 to 600us or 0 - 1/1666.66s
         ir_new_config.ir_exposure = (u16)(this->numeric_IRExposure->Value * 31200 / 1000);
+        device_context *device = current_device_context();
+        if (device) {
+            device->ir_image_width = ir_image_width;
+            device->ir_image_height = ir_image_height;
+            device->ir_exposure = (int)this->numeric_IRExposure->Value;
+            if (this->radioBtn_IRColorHeat->Checked)
+                device->ir_color_mode = 0;
+            else if (this->radioBtn_IRColorGrey->Checked)
+                device->ir_color_mode = 1;
+            else if (this->radioBtn_IRColorGreen->Checked)
+                device->ir_color_mode = 2;
+            else
+                device->ir_color_mode = 3;
+        }
         if (!this->chkBox_IRAutoExposure->Checked && enable_IRVideoPhoto) {
             enable_IRAutoExposure = false;
             ir_new_config.ir_digital_gain = (u8)this->trackBar_IRGain->Value;
@@ -6187,80 +7615,69 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
         // Initialize camera
         if (startNewConfig) {
-            // Configure the IR camera and take a photo or stream.
-            res = ir_sensor(ir_new_config);
+            IrTaskRequest^ request = gcnew IrTaskRequest();
+            request->nativeDevice = IntPtr(device);
+            request->nativeConfig = IntPtr(new ir_image_config(ir_new_config));
+            request->photo = !enable_IRVideoPhoto;
+            device->cancel_requested = false;
+            device->task_progress = 0;
+            device->task_result = 0;
+            device->task_started_ms = GetTickCount64();
+            device->task_total_ms = 0;
+            device->task_kind = DEVICE_TASK_IR;
 
-            // Get error
-            switch (res) {
-                case 1:
-                    error_msg = "1ID31";
-                    break;
-                case 2:
-                    error_msg = "2MCUON";
-                    break;
-                case 3:
-                    error_msg = "3MCUONBUSY";
-                    break;
-                case 4:
-                    error_msg = "4MCUMODESET";
-                    break;
-                case 5:
-                    error_msg = "5MCUSETBUSY";
-                    break;
-                case 6:
-                    error_msg = "6IRMODESET";
-                    break;
-                case 7:
-                    error_msg = "7IRSETBUSY";
-                    break;
-                case 8:
-                    error_msg = "8IRCFG";
-                    break;
-                case 9:
-                    error_msg = "9IRFCFG";
-                    break;
-                default:
-                    break;
-            }
-            if (res > 0)
-                this->lbl_IRStatus->Text = "Status: Error " + error_msg + "!";
+            Thread^ worker = gcnew Thread(gcnew ParameterizedThreadStart(this, &FormJoy::irTaskWorker));
+            worker->IsBackground = true;
+            worker->Name = String::Format(L"IR Device {0}", device->slot + 1);
+            deviceWorkers[device->slot] = worker;
+            worker->Start(request);
         }
         // Change camera configuration
         else {
             ir_new_config.ir_custom_register = ((u16)this->numeric_IRCustomRegAddr->Value) | ((u8)this->numeric_IRCustomRegVal->Value << 16);
-            res = ir_sensor_config_live(ir_new_config);
+            EnterCriticalSection(&device->ir_config_lock);
+            device->pending_ir_config = ir_new_config;
+            LeaveCriticalSection(&device->ir_config_lock);
+            device->pending_ir_config_update = true;
+            res = 0;
         }
 
         return res;
     }
     
     public: System::Void setIRPictureWindow(u8* buf_image, bool ir_video_photo) {
-        Bitmap^ MyImage = gcnew Bitmap(ir_image_width, ir_image_height, System::Drawing::Imaging::PixelFormat::Format24bppRgb);
+        device_context *device = current_device_context();
+        if (!device || device->ir_image_width <= 0 || device->ir_image_height <= 0)
+            return;
+        int imageWidth = device->ir_image_width;
+        int imageHeight = device->ir_image_height;
+        int colorMode = device->ir_color_mode;
+        Bitmap^ MyImage = gcnew Bitmap(imageWidth, imageHeight, System::Drawing::Imaging::PixelFormat::Format24bppRgb);
         int buf_pos = 0;
 
         // Skip slow SetPixel(). Reduce latency pixel set latency from 842us -> 260ns.
-        System::Drawing::Imaging::BitmapData^ bmd = MyImage->LockBits(System::Drawing::Rectangle(0, 0, ir_image_width, ir_image_height), System::Drawing::Imaging::ImageLockMode::ReadOnly, MyImage->PixelFormat);
+        System::Drawing::Imaging::BitmapData^ bmd = MyImage->LockBits(System::Drawing::Rectangle(0, 0, imageWidth, imageHeight), System::Drawing::Imaging::ImageLockMode::WriteOnly, MyImage->PixelFormat);
         int PixelSize = 3;
 
-        for (int y = 0; y < ir_image_height; y++) {
+        for (int y = 0; y < imageHeight; y++) {
             byte* row = (byte *)bmd->Scan0.ToPointer() + (y * bmd->Stride);
-            for (int x = 0; x < ir_image_width; x++) {
+            for (int x = 0; x < imageWidth; x++) {
                 // Ironbow Palette
-                if (this->radioBtn_IRColorHeat->Checked) {
+                if (colorMode == 0) {
                     // Values are in BGR in memory. Here in RGB order.
                     row[x * PixelSize + 2] = (iron_palette[buf_image[x + buf_pos]] >> 16)&0xFF;
                     row[x * PixelSize + 1] = (iron_palette[buf_image[x + buf_pos]] >> 8) & 0xFF;
                     row[x * PixelSize]     =  iron_palette[buf_image[x + buf_pos]] & 0xFF;
                 }
                 // Greyscale
-                else if (this->radioBtn_IRColorGrey->Checked) {
+                else if (colorMode == 1) {
                     // Values are in BGR in memory. Here in RGB order.
                     row[x * PixelSize + 2] = buf_image[x + buf_pos];
                     row[x * PixelSize + 1] = buf_image[x + buf_pos];
                     row[x * PixelSize]     = buf_image[x + buf_pos];
                 }
                 // Night vision
-                else if (this->radioBtn_IRColorGreen->Checked) {
+                else if (colorMode == 2) {
                     // Values are in BGR in memory. Here in RGB order.
                     row[x * PixelSize + 2] = 0;
                     row[x * PixelSize + 1] = buf_image[x + buf_pos];
@@ -6274,75 +7691,81 @@ public ref class FormJoy : public System::Windows::Forms::Form
                     row[x * PixelSize]     = 0;
                 }
             }
-            buf_pos += ir_image_width;
+            buf_pos += imageWidth;
         }
         MyImage->UnlockBits(bmd);
 
         Image^ rotatedImage = dynamic_cast<Image^>(MyImage);
         rotatedImage->RotateFlip(RotateFlipType::Rotate90FlipNone);
 
-        if (!enable_IRVideoPhoto)
-            rotatedImage->Save("IRcamera.png", System::Drawing::Imaging::ImageFormat::Png);
+        if (!enable_IRVideoPhoto) {
+            String^ photoName = String::Format(L"IRcamera_device{0}_{1}.png", device->slot + 1,
+                DateTime::Now.ToString(L"yyyyMMdd_HHmmss"));
+            String^ photoPath = Path::Combine(Path::GetDirectoryName(Application::ExecutablePath), photoName);
+            rotatedImage->Save(photoPath, System::Drawing::Imaging::ImageFormat::Png);
+        }
 
         Image^ resizedImage = gcnew Bitmap(240, 320);
         Graphics^ graphicsHandle = Graphics::FromImage(resizedImage);
         graphicsHandle->InterpolationMode = System::Drawing::Drawing2D::InterpolationMode::HighQualityBicubic;
         graphicsHandle->DrawImage(rotatedImage, 0, 0, 240, 320);
-
-        this->pictureBoxIR->Image = resizedImage;
-        this->pictureBoxIR->ClientSize = System::Drawing::Size(240, 320);
-        this->AutoScaleDimensions = System::Drawing::SizeF(96, 96);
+        delete graphicsHandle;
+        setSessionIRImage(device->slot, resizedImage);
     }
 
     private: System::Void btn_getImage_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (device && device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) + L".",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
         if (check_if_connected())
             return;
-
-        int res;
 
         this->btn_getIRStream->Enabled = false;
         this->btn_getIRImage->Enabled  = false;
         enable_IRVideoPhoto = false;
-
-        res = prepareSendIRConfig(true);
-        
-        if (res == 0)
-            this->lbl_IRStatus->Text = "Status: Done! Saved to IRcamera.png";
-
-        this->btn_getIRStream->Enabled = true;
-        this->btn_getIRImage->Enabled  = true;
+        int res = prepareSendIRConfig(true);
+        if (res != 0) {
+            this->lbl_IRStatus->Text = String::Format(L"Status: Configuration error {0}", res);
+            this->btn_getIRStream->Enabled = true;
+            this->btn_getIRImage->Enabled = true;
+        }
     }
 
     
     private: System::Void btn_getVideo_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (device && device->task_kind == DEVICE_TASK_IR) {
+            device->cancel_requested = true;
+            enable_IRVideoPhoto = false;
+            this->btn_getIRStream->Text = L"Stopping...";
+            this->btn_getIRStream->Enabled = false;
+            return;
+        }
+        if (device && device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) + L".",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
         if (check_if_connected())
             return;
 
-        int res;
-
         this->btn_getIRImage->Enabled = false;
         this->grpBox_IRRes->Enabled   = false;
-        if (enable_IRVideoPhoto) {
-            enable_IRVideoPhoto = false;
-            this->btn_getIRStream->Enabled = false;
-        }
-        else {
-            enable_IRVideoPhoto = true;
-            this->btn_getIRStream->Text = L"Stop";
-            this->btn_IRConfigLive->Enabled = true;
-            res = prepareSendIRConfig(true);
-
-            enable_IRVideoPhoto = false;
-            if (res == 0)
-                this->lbl_IRStatus->Text = L"Status: Standby";
-            this->btn_getIRImage->Enabled  = true;
-            this->grpBox_IRRes->Enabled    = true;
-            this->btn_getIRStream->Enabled = true;
-        }
-
-        
+        enable_IRVideoPhoto = true;
+        this->btn_getIRStream->Text = L"Stop";
         this->btn_IRConfigLive->Enabled = false;
-        this->btn_getIRStream->Text = L"Stream";
+        int res = prepareSendIRConfig(true);
+        if (res != 0) {
+            enable_IRVideoPhoto = false;
+            this->lbl_IRStatus->Text = String::Format(L"Status: Configuration error {0}", res);
+            this->btn_getIRImage->Enabled = true;
+            this->grpBox_IRRes->Enabled = true;
+            this->btn_getIRStream->Enabled = true;
+            this->btn_getIRStream->Text = L"Stream";
+        }
     }
 
 
@@ -6353,54 +7776,50 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
 
     private: System::Void btn_NFC_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (device && device->task_kind == DEVICE_TASK_NFC) {
+            device->cancel_requested = true;
+            enable_NFCScanning = false;
+            this->btn_NFC->Text = L"Stopping...";
+            this->btn_NFC->Enabled = false;
+            return;
+        }
+        if (device && device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) + L".",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
         if (check_if_connected())
             return;
 
-        if (enable_NFCScanning) {
-            this->btn_NFC->Text = "Scan";
-            enable_NFCScanning  = false;
-        }
-        else {
-            String^ error_msg;
-            this->btn_NFC->Text = "Stop";
-            enable_NFCScanning  = true;
-            Application::DoEvents();
-            int res = nfc_tag_info();
+        this->btn_NFC->Text = L"Stop";
+        enable_NFCScanning = true;
+        device->cancel_requested = false;
+        device->task_progress = 0;
+        device->task_result = 0;
+        device->task_started_ms = GetTickCount64();
+        device->task_total_ms = 0;
+        device->task_kind = DEVICE_TASK_NFC;
 
-            // Get error
-            switch (res) {
-                case 1:
-                    error_msg = "1ID31";
-                    break;
-                case 2:
-                    error_msg = "2MCUON";
-                    break;
-                case 3:
-                    error_msg = "3MCUONBUSY";
-                    break;
-                case 4:
-                    error_msg = "4MCUMODESET";
-                    break;
-                case 5:
-                    error_msg = "5MCUSETBUSY";
-                    break;
-                case 6:
-                    error_msg = "6NFCPOLL";
-                    break;
-                default:
-                    break;
-            }
-            if (res > 0)
-                this->txtBox_nfcUid->Text = "Error " + error_msg + "!";
-        }
-        this->btn_NFC->Text = "Scan";
-        enable_NFCScanning = false;
+        DeviceTaskRequest^ request = gcnew DeviceTaskRequest();
+        request->nativeDevice = IntPtr(device);
+        request->taskKind = DEVICE_TASK_NFC;
+        Thread^ worker = gcnew Thread(gcnew ParameterizedThreadStart(this, &FormJoy::genericDeviceTaskWorker));
+        worker->IsBackground = true;
+        worker->Name = String::Format(L"NFC Device {0}", device->slot + 1);
+        deviceWorkers[device->slot] = worker;
+        worker->Start(request);
     }
 
 
     private: System::Void btn_refreshUserCal_Click(System::Object^  sender, System::EventArgs^  e) {
         if (check_if_connected())
             return;
+
+        calibration_read_valid = false;
+        calibration_read_mac = L"";
+        this->btn_writeStickParams->Enabled = false;
+        this->btn_writeUserCal->Enabled = false;
 
         u8 user_stick_cal[22];
         u8 user_sensor_cal[26];
@@ -6413,15 +7832,39 @@ public ref class FormJoy : public System::Windows::Forms::Form
         memset(stick_model_pro_right, 0, sizeof(stick_model_pro_right));
         memset(decoded_stick_pair,    0, sizeof(decoded_stick_pair));
 
-        get_spi_data(0x8010, sizeof(user_stick_cal), user_stick_cal);
+        int readResult = get_spi_data(0x8010, sizeof(user_stick_cal), user_stick_cal);
         Sleep(100);
-        get_spi_data(0x8026, sizeof(user_sensor_cal), user_sensor_cal);
+        if (readResult == 0)
+            readResult = get_spi_data(0x8026, sizeof(user_sensor_cal), user_sensor_cal);
         Sleep(100);
-        get_spi_data(0x6089, sizeof(stick_model_main_left), stick_model_main_left);
-        if (handle_ok == 3) {
+        if (readResult == 0)
+            readResult = get_spi_data(0x6089, sizeof(stick_model_main_left), stick_model_main_left);
+        if (readResult == 0 && handle_ok == 3) {
             Sleep(100);
-            get_spi_data(0x609B, sizeof(stick_model_pro_right), stick_model_pro_right);
+            readResult = get_spi_data(0x609B, sizeof(stick_model_pro_right), stick_model_pro_right);
         }
+        if (readResult != 0) {
+            grpBox_leftStickUCal->Enabled = false;
+            grpBox_rightStickUCal->Enabled = false;
+            grpBox_CalUserAcc->Enabled = false;
+            grpBox_StickDevParam->Enabled = false;
+            this->btn_writeStickParams->Enabled = false;
+            this->btn_writeUserCal->Enabled = false;
+            MessageBox::Show(L"Calibration data could not be read completely. Writing remains disabled.",
+                L"SPI read failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
+        }
+
+        unsigned char calibrationDeviceInfo[10];
+        memset(calibrationDeviceInfo, 0, sizeof(calibrationDeviceInfo));
+        if (get_device_info(calibrationDeviceInfo) != 0) {
+            MessageBox::Show(L"Controller identity could not be verified. Writing remains disabled.",
+                L"Identity read failed", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
+        }
+        calibration_read_mac = String::Format("{0:X2}:{1:X2}:{2:X2}:{3:X2}:{4:X2}:{5:X2}",
+            calibrationDeviceInfo[4], calibrationDeviceInfo[5], calibrationDeviceInfo[6],
+            calibrationDeviceInfo[7], calibrationDeviceInfo[8], calibrationDeviceInfo[9]);
 
         // Left stick user cal
         if (handle_ok != 2) {
@@ -6512,14 +7955,49 @@ public ref class FormJoy : public System::Windows::Forms::Form
         grpBox_StickDevParam->Enabled = true;
         
         // Enable write buttons
+        calibration_read_valid = true;
         this->btn_writeStickParams->Enabled = true;
         this->btn_writeUserCal->Enabled = true;
     }
 
 
+    private: bool stickCalibrationIsOrdered(NumericUpDown^ xMinus, NumericUpDown^ xCenter,
+        NumericUpDown^ xPlus, NumericUpDown^ yMinus, NumericUpDown^ yCenter, NumericUpDown^ yPlus) {
+        return xMinus->Value < xCenter->Value && xCenter->Value < xPlus->Value &&
+            yMinus->Value < yCenter->Value && yCenter->Value < yPlus->Value;
+    }
+
     private: System::Void btn_writeUserCal_Click(System::Object^  sender, System::EventArgs^  e) {
         if (check_if_connected())
             return;
+        if (!calibrationStateMatchesCurrentController()) {
+            calibration_read_valid = false;
+            calibration_read_mac = L"";
+            this->btn_writeStickParams->Enabled = false;
+            this->btn_writeUserCal->Enabled = false;
+            MessageBox::Show(L"Read and validate this controller's calibration data before writing.",
+                L"Calibration write blocked", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
+        }
+
+        if (handle_ok != 2 && this->checkBox_enableLeftUserCal->Checked &&
+            !stickCalibrationIsOrdered(this->numeric_leftUserCal_x_minus,
+                this->numeric_leftUserCal_x_center, this->numeric_leftUserCal_x_plus,
+                this->numeric_leftUserCal_y_minus, this->numeric_leftUserCal_y_center,
+                this->numeric_leftUserCal_y_plus)) {
+            MessageBox::Show(L"Left stick calibration blocked: each axis must satisfy minus < center < plus.",
+                L"Invalid calibration", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
+        }
+        if (handle_ok != 1 && this->checkBox_enableRightUserCal->Checked &&
+            !stickCalibrationIsOrdered(this->numeric_rightUserCal_x_minus,
+                this->numeric_rightUserCal_x_center, this->numeric_rightUserCal_x_plus,
+                this->numeric_rightUserCal_y_minus, this->numeric_rightUserCal_y_center,
+                this->numeric_rightUserCal_y_plus)) {
+            MessageBox::Show(L"Right stick calibration blocked: each axis must satisfy minus < center < plus.",
+                L"Invalid calibration", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
+        }
 
         if (MessageBox::Show(L"Are you sure you want to continue?",
             L"Warning!", MessageBoxButtons::YesNo, MessageBoxIcon::Warning) == System::Windows::Forms::DialogResult::Yes) {
@@ -6589,6 +8067,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 Sleep(100);
                 res = write_spi_data(0x8026, sizeof(user_sensor_cal), user_sensor_cal);
             }
+            calibration_read_valid = false;
+            calibration_read_mac = L"";
+            this->btn_writeStickParams->Enabled = false;
+            this->btn_writeUserCal->Enabled = false;
             if (res == 0)
                 MessageBox::Show(L"The user calibration was written to SPI!", L"CTCaer's Joy-Con Toolkit - Write Success!", MessageBoxButtons::OK, MessageBoxIcon::Asterisk);
             else
@@ -6601,6 +8083,15 @@ public ref class FormJoy : public System::Windows::Forms::Form
     private: System::Void btn_writeStickParams_Click(System::Object^  sender, System::EventArgs^  e) {
         if (check_if_connected())
             return;
+        if (!calibrationStateMatchesCurrentController()) {
+            calibration_read_valid = false;
+            calibration_read_mac = L"";
+            this->btn_writeStickParams->Enabled = false;
+            this->btn_writeUserCal->Enabled = false;
+            MessageBox::Show(L"Read and validate this controller's calibration data before writing.",
+                L"Calibration write blocked", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
+        }
 
         if (MessageBox::Show(L"Warning!\n\nThese are stick device parameters coming from factory.\n\nAre you sure you want to continue?",
             L"Warning!", MessageBoxButtons::YesNo, MessageBoxIcon::Warning) == System::Windows::Forms::DialogResult::Yes) {
@@ -6629,6 +8120,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 Sleep(100);
                 res = write_spi_data(0x609B, sizeof(stick_model_pro_right), stick_model_pro_right);
             }
+            calibration_read_valid = false;
+            calibration_read_mac = L"";
+            this->btn_writeStickParams->Enabled = false;
+            this->btn_writeUserCal->Enabled = false;
             if (res == 0)
                 MessageBox::Show(L"The Stick Device Parameters were written to SPI!", L"CTCaer's Joy-Con Toolkit - Write Success!", MessageBoxButtons::OK, MessageBoxIcon::Asterisk);
             else
@@ -6638,6 +8133,18 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
 
     private: System::Boolean check_if_connected() {
+        if (handler_close != 0) {
+            MessageBox::Show(L"Wait for the current restore operation to finish.",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return true;
+        }
+        device_context *device = current_device_context();
+        if (device && device->task_kind != DEVICE_TASK_NONE) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) +
+                L". Stop that task before starting another operation.",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return true;
+        }
         if (!device_connection()) {
             MessageBox::Show(L"The device was disconnected!\n\n" +
                 L"Press a button on the controller to re-connect\nand try again!",
@@ -6649,8 +8156,9 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
 
-    public: System::Void show_ntag_contents(u8* ntag_buf, u8 ntag_pages) {
+    public: System::Void show_ntag_contents(int slot, u8* ntag_buf, u8 ntag_pages) {
         String^ ntag_temp_string = "";
+        String^ tag_type = "";
         for (int i = 0; i < ntag_pages; i++) {
             ntag_temp_string += String::Format("{0:X2}: ", i);
             for (int j = 0; j < 4; j++)
@@ -6668,31 +8176,33 @@ public ref class FormJoy : public System::Windows::Forms::Form
             if (i == 4) {
                 switch (ntag_pages) {
                     case 45:
-                        this->txtBox_nfcUid->Text += "213 ";
+                        tag_type += "213 ";
                         break;
                     case 135:
-                        this->txtBox_nfcUid->Text += "215 ";
+                        tag_type += "215 ";
                         break;
                     case 231:
-                        this->txtBox_nfcUid->Text += "216 ";
+                        tag_type += "216 ";
                         break;
                     default:
-                        this->txtBox_nfcUid->Text += "???";
+                        tag_type += "???";
                         break;
                 }
                 switch (ntag_buf[16]) {
                     case 0xA5:
-                        this->txtBox_nfcUid->Text += "(Amiibo)";
+                        tag_type += "(Amiibo)";
                         break;
                     case 0x01:
-                        this->txtBox_nfcUid->Text += "(NDEF)";
+                        tag_type += "(NDEF)";
                         break;
                     default:
                         break;
                 }
             }
         }
-        this->txtBox_NFCTag->Text = ntag_temp_string;
+        if (!String::IsNullOrEmpty(tag_type))
+            setSessionControlText(slot, L"txtBox_nfcUid", tag_type, true);
+        setSessionControlText(slot, L"txtBox_NFCTag", ntag_temp_string, false);
     }
 };
 }

@@ -21,6 +21,9 @@
     <ClCompile Include="jctool.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="joycon_simulator.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="hidapi.h">
@@ -48,6 +51,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="hidapi_log.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="joycon_simulator.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
