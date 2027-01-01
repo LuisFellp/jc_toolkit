@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <Windows.h>
 
 #include "hidapi.h"
@@ -136,6 +137,9 @@ extern int get_raw_ir_image(u8 mode, u8 show_status);
 extern int ir_sensor(ir_image_config &ir_cfg);
 extern int ir_sensor_config_live(ir_image_config &ir_cfg);
 extern int nfc_tag_info();
+struct device_context;
+extern void start_ir_recording(device_context *device);
+extern int save_ir_recording(device_context *device, const std::wstring &path);
 extern int silence_input_report();
 
 enum device_task_kind {
@@ -146,6 +150,18 @@ enum device_task_kind {
     DEVICE_TASK_IR,
     DEVICE_TASK_NFC,
     DEVICE_TASK_RESTORE
+};
+
+enum stick_drift_state { DRIFT_IDLE = 0, DRIFT_REQUESTED, DRIFT_MEASURING, DRIFT_DONE };
+
+// In percent of the calibrated range. Index 0 is the left stick, 1 the right one.
+struct stick_drift_result {
+    bool present;
+    bool valid_calibration;
+    int samples;
+    float offset_x;
+    float offset_y;
+    float wobble;
 };
 
 struct device_context {
@@ -180,6 +196,18 @@ struct device_context {
     ir_image_config pending_ir_config;
     std::atomic<bool> pending_ir_config_update;
 
+    // IR stream recording. The frames are guarded by ir_config_lock.
+    std::atomic<bool> ir_recording;
+    std::atomic<unsigned long long> ir_recording_started_ms;
+    std::vector<std::vector<u8>> ir_recorded_frames;
+    std::vector<unsigned long long> ir_recorded_times;
+    int ir_recorded_width;
+    int ir_recorded_height;
+
+    // Stick drift test, measured by the button test loop.
+    std::atomic<int> drift_state;
+    stick_drift_result drift_result[2];
+
     device_context()
         : slot(-1), device_type(0), product_id(0), hid_handle(nullptr),
           connected(false), present(false), initialized(false), cancel_requested(false),
@@ -188,7 +216,9 @@ struct device_context {
           cancel_spi_dump_state(false), task_kind(DEVICE_TASK_NONE),
           task_progress(0), task_result(0), task_started_ms(0), task_total_ms(0),
           packet_counter(0), ir_max_fragment(0), ir_image_width(0), ir_image_height(0),
-          ir_color_mode(0), ir_exposure(0), pending_ir_config{}, pending_ir_config_update(false) {
+          ir_color_mode(0), ir_exposure(0), pending_ir_config{}, pending_ir_config_update(false),
+          ir_recording(false), ir_recording_started_ms(0), ir_recorded_width(0), ir_recorded_height(0),
+          drift_state(DRIFT_IDLE), drift_result{} {
         InitializeCriticalSection(&io_lock);
         InitializeCriticalSection(&ir_config_lock);
     }

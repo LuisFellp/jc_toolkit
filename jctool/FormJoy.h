@@ -30,6 +30,7 @@ public:
     String^ deviceName;
     String^ customName;
     String^ batteryText;
+    bool batteryLow;
     String^ temperatureText;
     String^ rumbleFileName;
     String^ rumbleTypeText;
@@ -70,6 +71,7 @@ public:
         deviceName = L"";
         customName = L"";
         batteryText = L"";
+        batteryLow = false;
         temperatureText = L"";
         rumbleFileName = L"No file loaded";
         rumbleTypeText = L"";
@@ -274,7 +276,14 @@ public ref class FormJoy : public System::Windows::Forms::Form
 #pragma region Class Variables
     private: int activeSlot;
     private: bool shuttingDown;
+    private: Color normalSlotTextColor;
     private: int controllerPollTicks;
+    private: unsigned long long batteryNextPollMs;
+    private: System::Windows::Forms::NotifyIcon^ batteryNotice;
+    private: String^ irRecordNotice;
+    private: bool savingIrRecording;
+    private: Thread^ irSaveWorker;
+    private: unsigned long long irRecordNoticeUntilMs;
     private: String^ knownControllerPaths;
     private: String^ pendingControllerPaths;
     private: bool restoringDeviceUi;
@@ -405,6 +414,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
     public:  System::Windows::Forms::TextBox^  textBox_btn_test_subreply;
     private: System::Windows::Forms::ToolStripMenuItem^  buttonTestToolStripMenuItem;
     private: System::Windows::Forms::Button^  btn_runBtnTest;
+    private: System::Windows::Forms::Button^  btn_driftTest;
     private: System::Windows::Forms::GroupBox^  grpBox_StickCal;
     public:  System::Windows::Forms::TextBox^  textBox_lstick_ucal;
     public:  System::Windows::Forms::TextBox^  textBox_rstick_ucal;
@@ -455,6 +465,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
     public:  System::Windows::Forms::Label^  lbl_IRHelp;
     private: System::Windows::Forms::Label^  lbl_exposure;
     private: System::Windows::Forms::Button^  btn_getIRStream;
+    private: System::Windows::Forms::Button^  btn_IRRecord;
     private: System::Windows::Forms::GroupBox^  grpBox_nfc;
     private: System::Windows::Forms::Button^  btn_NFC;
     private: System::Windows::Forms::Label^  lbl_nfcHelp;
@@ -642,6 +653,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->textBox_btn_test_subreply = (gcnew System::Windows::Forms::TextBox());
             this->grpBox_ButtonTest = (gcnew System::Windows::Forms::GroupBox());
             this->btn_runBtnTest = (gcnew System::Windows::Forms::Button());
+            this->btn_driftTest = (gcnew System::Windows::Forms::Button());
             this->grpBox_StickCal = (gcnew System::Windows::Forms::GroupBox());
             this->textBox_lstick_fcal = (gcnew System::Windows::Forms::TextBox());
             this->textBox_rstick_fcal = (gcnew System::Windows::Forms::TextBox());
@@ -666,6 +678,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->pictureBoxIR = (gcnew System::Windows::Forms::PictureBox());
             this->btn_getIRImage = (gcnew System::Windows::Forms::Button());
             this->btn_getIRStream = (gcnew System::Windows::Forms::Button());
+            this->btn_IRRecord = (gcnew System::Windows::Forms::Button());
             this->numeric_IRCustomRegVal = (gcnew System::Windows::Forms::NumericUpDown());
             this->numeric_IRCustomRegAddr = (gcnew System::Windows::Forms::NumericUpDown());
             this->btn_IRConfigLive = (gcnew System::Windows::Forms::Button());
@@ -2302,6 +2315,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->grpBox_ButtonTest->BackColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(70)),
                 static_cast<System::Int32>(static_cast<System::Byte>(70)), static_cast<System::Int32>(static_cast<System::Byte>(70)));
             this->grpBox_ButtonTest->Controls->Add(this->btn_runBtnTest);
+            this->grpBox_ButtonTest->Controls->Add(this->btn_driftTest);
             this->grpBox_ButtonTest->Controls->Add(this->textBox_btn_test_reply);
             this->grpBox_ButtonTest->Controls->Add(this->textBox_btn_test_subreply);
             this->grpBox_ButtonTest->FlatStyle = System::Windows::Forms::FlatStyle::Flat;
@@ -2324,13 +2338,30 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->btn_runBtnTest->FlatStyle = System::Windows::Forms::FlatStyle::Flat;
             this->btn_runBtnTest->Font = (gcnew System::Drawing::Font(L"Segoe UI Semibold", 9.75F, System::Drawing::FontStyle::Bold, System::Drawing::GraphicsUnit::Point,
                 static_cast<System::Byte>(161)));
-            this->btn_runBtnTest->Location = System::Drawing::Point(66, 359);
+            this->btn_runBtnTest->Location = System::Drawing::Point(15, 359);
             this->btn_runBtnTest->Name = L"btn_runBtnTest";
             this->btn_runBtnTest->Size = System::Drawing::Size(88, 30);
             this->btn_runBtnTest->TabIndex = 36;
             this->btn_runBtnTest->Text = L"Turn on";
             this->btn_runBtnTest->UseVisualStyleBackColor = false;
             this->btn_runBtnTest->Click += gcnew System::EventHandler(this, &FormJoy::btn_runBtnTest_Click);
+            // 
+            // btn_driftTest
+            // 
+            this->btn_driftTest->BackColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(85)), static_cast<System::Int32>(static_cast<System::Byte>(85)),
+                static_cast<System::Int32>(static_cast<System::Byte>(85)));
+            this->btn_driftTest->FlatAppearance->BorderColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(85)),
+                static_cast<System::Int32>(static_cast<System::Byte>(85)), static_cast<System::Int32>(static_cast<System::Byte>(85)));
+            this->btn_driftTest->FlatStyle = System::Windows::Forms::FlatStyle::Flat;
+            this->btn_driftTest->Font = (gcnew System::Drawing::Font(L"Segoe UI Semibold", 9.75F, System::Drawing::FontStyle::Bold, System::Drawing::GraphicsUnit::Point,
+                static_cast<System::Byte>(161)));
+            this->btn_driftTest->Location = System::Drawing::Point(117, 359);
+            this->btn_driftTest->Name = L"btn_driftTest";
+            this->btn_driftTest->Size = System::Drawing::Size(88, 30);
+            this->btn_driftTest->TabIndex = 36;
+            this->btn_driftTest->Text = L"Drift test";
+            this->btn_driftTest->UseVisualStyleBackColor = false;
+            this->btn_driftTest->Click += gcnew System::EventHandler(this, &FormJoy::btn_driftTest_Click);
             // 
             // grpBox_StickCal
             // 
@@ -2662,6 +2693,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->grpBox_IR->Controls->Add(this->pictureBoxIR);
             this->grpBox_IR->Controls->Add(this->btn_getIRImage);
             this->grpBox_IR->Controls->Add(this->btn_getIRStream);
+            this->grpBox_IR->Controls->Add(this->btn_IRRecord);
             this->grpBox_IR->FlatStyle = System::Windows::Forms::FlatStyle::Flat;
             this->grpBox_IR->ForeColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(9)), static_cast<System::Int32>(static_cast<System::Byte>(255)),
                 static_cast<System::Int32>(static_cast<System::Byte>(206)));
@@ -2722,9 +2754,9 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->btn_getIRImage->Font = (gcnew System::Drawing::Font(L"Segoe UI Semibold", 10));
             this->btn_getIRImage->ForeColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(255)), static_cast<System::Int32>(static_cast<System::Byte>(188)),
                 static_cast<System::Int32>(static_cast<System::Byte>(0)));
-            this->btn_getIRImage->Location = System::Drawing::Point(28, 403);
+            this->btn_getIRImage->Location = System::Drawing::Point(7, 403);
             this->btn_getIRImage->Name = L"btn_getIRImage";
-            this->btn_getIRImage->Size = System::Drawing::Size(87, 30);
+            this->btn_getIRImage->Size = System::Drawing::Size(78, 30);
             this->btn_getIRImage->TabIndex = 1;
             this->btn_getIRImage->Text = L"Capture";
             this->btn_getIRImage->UseVisualStyleBackColor = false;
@@ -2740,13 +2772,31 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->btn_getIRStream->Font = (gcnew System::Drawing::Font(L"Segoe UI Semibold", 10));
             this->btn_getIRStream->ForeColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(255)), static_cast<System::Int32>(static_cast<System::Byte>(60)),
                 static_cast<System::Int32>(static_cast<System::Byte>(40)));
-            this->btn_getIRStream->Location = System::Drawing::Point(137, 403);
+            this->btn_getIRStream->Location = System::Drawing::Point(87, 403);
             this->btn_getIRStream->Name = L"btn_getIRStream";
-            this->btn_getIRStream->Size = System::Drawing::Size(87, 30);
+            this->btn_getIRStream->Size = System::Drawing::Size(78, 30);
             this->btn_getIRStream->TabIndex = 32;
             this->btn_getIRStream->Text = L"Stream";
             this->btn_getIRStream->UseVisualStyleBackColor = false;
             this->btn_getIRStream->Click += gcnew System::EventHandler(this, &FormJoy::btn_getVideo_Click);
+            // 
+            // btn_IRRecord
+            // 
+            this->btn_IRRecord->BackColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(85)), static_cast<System::Int32>(static_cast<System::Byte>(85)),
+                static_cast<System::Int32>(static_cast<System::Byte>(85)));
+            this->btn_IRRecord->FlatAppearance->BorderColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(85)),
+                static_cast<System::Int32>(static_cast<System::Byte>(85)), static_cast<System::Int32>(static_cast<System::Byte>(85)));
+            this->btn_IRRecord->FlatStyle = System::Windows::Forms::FlatStyle::Flat;
+            this->btn_IRRecord->Font = (gcnew System::Drawing::Font(L"Segoe UI Semibold", 10));
+            this->btn_IRRecord->ForeColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(255)), static_cast<System::Int32>(static_cast<System::Byte>(60)),
+                static_cast<System::Int32>(static_cast<System::Byte>(40)));
+            this->btn_IRRecord->Location = System::Drawing::Point(167, 403);
+            this->btn_IRRecord->Name = L"btn_IRRecord";
+            this->btn_IRRecord->Size = System::Drawing::Size(78, 30);
+            this->btn_IRRecord->TabIndex = 32;
+            this->btn_IRRecord->Text = L"Record";
+            this->btn_IRRecord->UseVisualStyleBackColor = false;
+            this->btn_IRRecord->Click += gcnew System::EventHandler(this, &FormJoy::btn_IRRecord_Click);
             // 
             // numeric_IRCustomRegVal
             // 
@@ -4227,7 +4277,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->Name = L"FormJoy";
             this->SizeGripStyle = System::Windows::Forms::SizeGripStyle::Hide;
             this->StartPosition = System::Windows::Forms::FormStartPosition::CenterScreen;
-            this->Text = L"Joy-Con Toolkit v5.3.3 Multi-device";
+            this->Text = L"Joy-Con Toolkit v5.3.4 Multi-device";
             this->FormClosing += gcnew System::Windows::Forms::FormClosingEventHandler(this, &FormJoy::Form1_FormClosing);
             this->SizeChanged += gcnew System::EventHandler(this, &FormJoy::fixToolstripOverlap);
             this->grpBox_Color->ResumeLayout(false);
@@ -4983,6 +5033,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
     private: System::Void refreshDeviceStatusUi() {
+        if (normalSlotTextColor.IsEmpty)
+            normalSlotTextColor = deviceSlotButtons[0]->ForeColor;
         int runningTasks = 0;
         int taskRowIndex = 0;
         unsigned long long now = GetTickCount64();
@@ -5015,6 +5067,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
 
                 String^ status = device->connected ? L"Ready" : L"Disconnected";
                 int task = device->task_kind;
+                bool lowBattery = device->connected && deviceUiStates[i]->batteryLow;
                 if (task != DEVICE_TASK_NONE) {
                     int progress = device->task_progress.load();
                     status = progress > 0
@@ -5027,6 +5080,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
                     status = L"Task stopped";
                 else if (device->task_result == 3)
                     status = L"Task failed";
+                if (lowBattery && task == DEVICE_TASK_NONE)
+                    status = L"LOW BATTERY";
                 if (i == activeSlot)
                     status = L"CURRENT  |  " + status;
 
@@ -5038,6 +5093,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 slotButton->Enabled = true;
             }
 
+            slotButton->ForeColor = device && device->connected && deviceUiStates[i]->batteryLow
+                ? Color::FromArgb(255, 170, 60) : normalSlotTextColor;
             bool selected = i == activeSlot;
             slotButton->FlatAppearance->BorderSize = selected ? 2 : 1;
             slotButton->FlatAppearance->BorderColor = selected
@@ -5142,6 +5199,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         if (shuttingDown)
             return;
         detectControllerChanges();
+        pollBatteries();
+        showDriftResults();
         refreshDeviceStatusUi();
         if (activeSlot >= 0) {
             device_context *device = get_device_slot(activeSlot);
@@ -5184,7 +5243,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 this->grpBox_IRRes->Enabled = false;
                 this->btn_IRConfigLive->Enabled = device->enable_ir_video_photo_state && !device->cancel_requested;
             }
-            else if (device && option_is_on == 6) {
+            updateRecordButton(device);
+            if (device && device->task_kind != DEVICE_TASK_IR && option_is_on == 6) {
                 this->btn_getIRStream->Text = L"Stream";
                 this->btn_getIRStream->Enabled = true;
                 this->btn_getIRImage->Enabled = true;
@@ -5380,6 +5440,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
         delete config;
         device->enable_ir_video_photo_state = false;
+        if (device->ir_recording)
+            saveIrRecording(device); // Stopping the stream also ends the recording
         device->task_result = device->cancel_requested ? 2 : (result == 0 ? 1 : 3);
         device->task_kind = DEVICE_TASK_NONE;
         device->task_total_ms = 0;
@@ -5782,20 +5844,62 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
     }
 
-    private: System::Void update_battery() {
-        unsigned char batt_info[3];
-        memset(batt_info, 0, sizeof(batt_info));
-
-        if (get_battery(batt_info)) {
-            this->toolStripLabel_batt->Text = L" N/A";
+    // Warns once when a controller runs low, and again only after it was charged.
+    private: System::Void noteBattery(int slot, int percent, bool charging) {
+        DeviceUiState^ state = deviceUiStates[slot];
+        if (charging || percent > 20) {
+            state->batteryLow = false;
             return;
         }
+        if (percent > 15 || state->batteryLow)
+            return;
+        state->batteryLow = true;
+        if (!batteryNotice) {
+            batteryNotice = gcnew System::Windows::Forms::NotifyIcon();
+            batteryNotice->Icon = this->Icon;
+            batteryNotice->Text = L"Joy-Con Toolkit";
+        }
+        batteryNotice->Visible = true;
+        String^ name = String::IsNullOrWhiteSpace(state->customName)
+            ? deviceTypeName(get_device_slot(slot)->device_type) : state->customName;
+        batteryNotice->ShowBalloonTip(10000, L"Low battery",
+            String::Format(L"{0} is at {1}%. Charge it soon.", name, percent), ToolTipIcon::Warning);
+    }
 
+    // Only idle controllers are asked, and rarely, so this does not disturb tasks or keep them awake.
+    private: System::Void pollBatteries() {
+        unsigned long long now = GetTickCount64();
+        unsigned long long interval = 5 * 60 * 1000;
+        String^ simulatedInterval = Environment::GetEnvironmentVariable(L"JCTOOL_SIM_BATTERY_POLL_MS");
+        if (simulatedInterval)
+            interval = Convert::ToUInt64(simulatedInterval);
+        if (batteryNextPollMs == 0)
+            batteryNextPollMs = now + min(interval, 5000ULL); // Also fills in the controllers not opened yet
+        if (now < batteryNextPollMs || handler_close != 0 || !this->CanFocus)
+            return;
+        batteryNextPollMs = now + interval;
+        device_context *previous = current_device_context();
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            if (!device || !device->connected || device->task_kind != DEVICE_TASK_NONE)
+                continue;
+            unsigned char info[3] = { 0 };
+            set_thread_device_context(device);
+            int failed = get_battery(info);
+            set_thread_device_context(previous);
+            if (failed)
+                continue;
+            u16 voltage = info[1] | (info[2] << 8);
+            int percent = batteryPercent(voltage);
+            deviceUiStates[i]->batteryText = String::Format(" {0:f2}V - {1:D}%", (voltage * 2.5) / 1000, percent);
+            if (i == activeSlot)
+                this->toolStripLabel_batt->Text = deviceUiStates[i]->batteryText;
+            noteBattery(i, percent, (info[0] & 0x10) != 0);
+        }
+    }
+
+    private: int batteryPercent(u16 batt_volt) {
         int batt_percent = 0;
-        int batt = ((u8)batt_info[0] & 0xF0) >> 4;
-        
-        // Calculate aproximate battery percent from regulated voltage
-        u16 batt_volt = (u8)batt_info[1] + ((u8)batt_info[2] << 8);
         if (batt_volt < 0x560)
             batt_percent = 1;
         else if (batt_volt > 0x55F && batt_volt < 0x5A0) {
@@ -5812,6 +5916,26 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
         else if (batt_volt > 0x657)
             batt_percent = 100;
+        return batt_percent;
+    }
+
+    private: System::Void update_battery() {
+        unsigned char batt_info[3];
+        memset(batt_info, 0, sizeof(batt_info));
+
+        if (get_battery(batt_info)) {
+            this->toolStripLabel_batt->Text = L" N/A";
+            return;
+        }
+
+        int batt_percent = 0;
+        int batt = ((u8)batt_info[0] & 0xF0) >> 4;
+        
+        // Calculate aproximate battery percent from regulated voltage
+        u16 batt_volt = (u8)batt_info[1] + ((u8)batt_info[2] << 8);
+        batt_percent = batteryPercent(batt_volt);
+        if (activeSlot >= 0)
+            noteBattery(activeSlot, batt_percent, (batt & 1) != 0);
 
         this->toolStripLabel_batt->Text = String::Format(" {0:f2}V - {1:D}%", (batt_volt * 2.5) / 1000, batt_percent);
 
@@ -5929,6 +6053,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
 
         shuttingDown = true;
+        if (batteryNotice)
+            batteryNotice->Visible = false;
         if (taskOverviewTimer)
             taskOverviewTimer->Stop();
         if (irDisplayTimer)
@@ -5947,6 +6073,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
             if (deviceWorkers && deviceWorkers[i] && deviceWorkers[i]->IsAlive)
                 deviceWorkers[i]->Join();
         }
+        if (irSaveWorker && irSaveWorker->IsAlive)
+            irSaveWorker->Join();
         e->Cancel = false;
     }
 
@@ -7355,6 +7483,118 @@ public ref class FormJoy : public System::Windows::Forms::Form
         this->toolTip1->SetToolTip(this->trackBar_hf_amp,  String::Format("{0:d}%", (int)(hf_gain * 100.01f)));
         this->toolTip1->SetToolTip(this->trackBar_hf_freq, String::Format("{0:d}%", (int)(hf_pitch * 100.01f)));
         vib_converted = 0;
+    }
+
+    private: System::Void btn_driftTest_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        bool testRunning = device && device->task_kind == DEVICE_TASK_BUTTON_TEST;
+        if (testRunning && device->drift_state != DRIFT_IDLE)
+            return;
+        if (!testRunning && check_if_connected())
+            return;
+        if (MessageBox::Show(L"Spin the stick a few times and let it go.\n"
+            L"Then put the controller down, click OK and do not touch it for 5 seconds.",
+            L"Stick drift test", MessageBoxButtons::OKCancel, MessageBoxIcon::Information) != System::Windows::Forms::DialogResult::OK)
+            return;
+        // The controller may have left, or the test may have ended, while the message was open.
+        if (device != current_device_context() || !device->connected)
+            return;
+        device->drift_state = DRIFT_REQUESTED;
+        if (device->task_kind == DEVICE_TASK_NONE)
+            btn_runBtnTest_Click(sender, e);
+    }
+
+    private: String^ describeDrift(const stick_drift_result &result) {
+        if (!result.valid_calibration)
+            return L"The stored calibration is not valid, so drift cannot be measured.";
+        float offset = sqrtf(result.offset_x * result.offset_x + result.offset_y * result.offset_y);
+        String^ verdict;
+        if (result.wobble > 10.0f)
+            verdict = L"The stick moved during the test. Repeat it without touching the controller.";
+        else if (offset < 5.0f)
+            verdict = L"Good: it rests at the center.";
+        else if (offset < 15.0f)
+            verdict = L"Slight offset. A usual 15% dead zone hides it.";
+        else
+            verdict = L"Drift: games may see movement. Calibrating may help.";
+        return String::Format(L"Distance from center: {0:f1}%  (X {1:f1}%, Y {2:f1}%)\nWobble: {3:f1}%\n{4}",
+            offset, result.offset_x, result.offset_y, result.wobble, verdict);
+    }
+
+    private: System::Void showDriftResults() {
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            if (!device || device->drift_state == DRIFT_IDLE)
+                continue;
+            if (device->drift_state != DRIFT_DONE) {
+                if (device->task_kind != DEVICE_TASK_BUTTON_TEST)
+                    device->drift_state = DRIFT_IDLE; // The test was stopped or failed
+                continue;
+            }
+            // Cleared first, because this timer keeps running behind the message box.
+            device->drift_state = DRIFT_IDLE;
+            String^ message = L"";
+            if (device->drift_result[0].present)
+                message += L"Left stick\n" + describeDrift(device->drift_result[0]);
+            if (device->drift_result[1].present)
+                message += (message->Length ? L"\n\n" : L"") + L"Right stick\n" + describeDrift(device->drift_result[1]);
+            MessageBox::Show(message, L"Stick drift test", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
+    }
+
+    private: System::Void updateRecordButton(device_context *device) {
+        unsigned long long now = GetTickCount64();
+        if (device && device->ir_recording) {
+            unsigned long long elapsed = now - device->ir_recording_started_ms;
+            this->btn_IRRecord->Text = String::Format(L"Save {0}s", elapsed / 1000);
+            if (elapsed >= 30000)
+                saveIrRecordingInBackground(device);
+        }
+        else
+            this->btn_IRRecord->Text = now < irRecordNoticeUntilMs ? irRecordNotice : L"Record";
+        this->btn_IRRecord->Enabled = device && device->task_kind == DEVICE_TASK_IR &&
+            device->enable_ir_video_photo_state && !device->cancel_requested && !savingIrRecording;
+    }
+
+    private: System::Void btn_IRRecord_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        if (!device || device->task_kind != DEVICE_TASK_IR || !device->enable_ir_video_photo_state)
+            return;
+        if (savingIrRecording)
+            return;
+        if (device->ir_recording)
+            saveIrRecordingInBackground(device);
+        else
+            start_ir_recording(device);
+        updateRecordButton(device);
+    }
+
+    // Encoding takes a while, so it must not run on the window's thread.
+    // Closing the window waits for it.
+    private: System::Void saveIrRecordingInBackground(device_context *device) {
+        device->ir_recording = false;
+        savingIrRecording = true;
+        irRecordNotice = L"Saving...";
+        irRecordNoticeUntilMs = UInt64::MaxValue;
+        irSaveWorker = gcnew Thread(gcnew ParameterizedThreadStart(this, &FormJoy::saveIrRecordingWorker));
+        irSaveWorker->IsBackground = true;
+        irSaveWorker->Start(IntPtr(device));
+    }
+
+    private: System::Void saveIrRecordingWorker(System::Object^ nativeDevice) {
+        saveIrRecording(static_cast<device_context *>(safe_cast<IntPtr>(nativeDevice).ToPointer()));
+        savingIrRecording = false;
+    }
+
+    private: System::Void saveIrRecording(device_context *device) {
+        String^ name = String::Format(L"IRstream_device{0}_{1}.gif", device->slot + 1,
+            DateTime::Now.ToString(L"yyyyMMdd_HHmmss"));
+        String^ path = Path::Combine(Path::GetDirectoryName(Application::ExecutablePath), name);
+        pin_ptr<const wchar_t> nativePath = PtrToStringChars(path);
+        int frames = save_ir_recording(device, std::wstring(nativePath));
+        irRecordNotice = frames > 0 ? L"Saved!" : (frames == 0 ? L"No frames" : L"Failed");
+        irRecordNoticeUntilMs = GetTickCount64() + 3000;
     }
 
     private: System::Void btn_runBtnTest_Click(System::Object^  sender, System::EventArgs^  e) {

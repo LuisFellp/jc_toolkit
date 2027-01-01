@@ -17,6 +17,7 @@
 #include "tune.h"
 #include "FormJoy.h"
 #include "hidapi_log.h"
+#include "gif_writer.h"
 
 using namespace CppWinFormJoy;
 
@@ -1005,6 +1006,64 @@ int send_internal_command(const u8* arg, size_t arg_len) {
 
 int get_raw_ir_image(u8 mode, u8 show_status);
 
+// Measures how far the released sticks rest from their calibrated center.
+class stick_drift_meter {
+public:
+    void start() {
+        memset(sum_, 0, sizeof(sum_));
+        memset(low_, 0, sizeof(low_));
+        memset(high_, 0, sizeof(high_));
+        samples_ = 0;
+        started_ms_ = GetTickCount64();
+    }
+
+    void add(int stick, u16 x, u16 y, const u16 cal_x[3], const u16 cal_y[3]) {
+        float value[2] = { percent(x, cal_x), percent(y, cal_y) };
+        for (int axis = 0; axis < 2; axis++) {
+            sum_[stick][axis] += value[axis];
+            if (samples_ == 0 || value[axis] < low_[stick][axis]) low_[stick][axis] = value[axis];
+            if (samples_ == 0 || value[axis] > high_[stick][axis]) high_[stick][axis] = value[axis];
+        }
+    }
+
+    // Called once per report, after both sticks were added.
+    bool next_sample() {
+        samples_++;
+        return GetTickCount64() - started_ms_ >= 5000;
+    }
+
+    stick_drift_result result(int stick, bool present, const u16 cal_x[3], const u16 cal_y[3]) const {
+        stick_drift_result value = {};
+        value.present = present;
+        value.valid_calibration = valid(cal_x) && valid(cal_y);
+        value.samples = samples_;
+        if (samples_ > 0) {
+            value.offset_x = (float)(sum_[stick][0] / samples_);
+            value.offset_y = (float)(sum_[stick][1] / samples_);
+            value.wobble = max(high_[stick][0] - low_[stick][0], high_[stick][1] - low_[stick][1]);
+        }
+        return value;
+    }
+
+private:
+    static bool valid(const u16 cal[3]) {
+        return cal[0] < cal[1] && cal[1] < cal[2] && cal[2] <= 0xFFF;
+    }
+
+    static float percent(u16 raw, const u16 cal[3]) {
+        if (!valid(cal))
+            return 0.0f;
+        int range = raw >= cal[1] ? cal[2] - cal[1] : cal[1] - cal[0];
+        return ((int)raw - cal[1]) * 100.0f / range;
+    }
+
+    double sum_[2][2];
+    float low_[2][2];
+    float high_[2][2];
+    int samples_;
+    unsigned long long started_ms_;
+};
+
 int button_test() {
     device_io_guard io_guard(current_device_context());
     int res;
@@ -1228,8 +1287,26 @@ int button_test() {
     gyro_cal_coeff[2] = (float)(936.0 / (float)(13371 - uint16_to_int16(sensor_cal[1][2])) * 0.01745329251994);
 
     // Input report loop
+    device_context *device = current_device_context();
+    stick_drift_meter drift;
     while (enable_button_test) {
         res = hid_read_timeout(handle, buf_reply, sizeof(buf_reply), 200);
+
+        if (device->drift_state == DRIFT_REQUESTED) {
+            drift.start();
+            device->drift_state = DRIFT_MEASURING;
+        }
+        if (res > 12 && buf_reply[0] == 0x30 && device->drift_state == DRIFT_MEASURING) {
+            drift.add(0, buf_reply[6] | (u16)((buf_reply[7] & 0xF) << 8), (buf_reply[7] >> 4) | (buf_reply[8] << 4),
+                stick_cal_x_l, stick_cal_y_l);
+            drift.add(1, buf_reply[9] | (u16)((buf_reply[10] & 0xF) << 8), (buf_reply[10] >> 4) | (buf_reply[11] << 4),
+                stick_cal_x_r, stick_cal_y_r);
+            if (drift.next_sample()) {
+                device->drift_result[0] = drift.result(0, handle_ok != 2, stick_cal_x_l, stick_cal_y_l);
+                device->drift_result[1] = drift.result(1, handle_ok != 1, stick_cal_x_r, stick_cal_y_r);
+                device->drift_state = DRIFT_DONE;
+            }
+        }
 
         if (res > 12) {
             if (buf_reply[0] == 0x21 || buf_reply[0] == 0x30 || buf_reply[0] == 0x31 || buf_reply[0] == 0x32 || buf_reply[0] == 0x33) {
@@ -1710,6 +1787,68 @@ void drawCluster(u8* buffer, u16* data) {
     vline(buffer, cx, y0, y1, brightness);
 }
 
+static const unsigned long long IR_RECORDING_MAX_MS = 30000;
+
+void start_ir_recording(device_context *device) {
+    EnterCriticalSection(&device->ir_config_lock);
+    device->ir_recorded_frames.clear();
+    device->ir_recorded_times.clear();
+    device->ir_recorded_width = device->ir_image_width;
+    device->ir_recorded_height = device->ir_image_height;
+    LeaveCriticalSection(&device->ir_config_lock);
+    device->ir_recording_started_ms = GetTickCount64();
+    device->ir_recording = true;
+}
+
+static void record_ir_frame(device_context *device, const u8 *image) {
+    unsigned long long now = GetTickCount64();
+    if (!device->ir_recording || now - device->ir_recording_started_ms > IR_RECORDING_MAX_MS)
+        return;
+    EnterCriticalSection(&device->ir_config_lock);
+    // Viewers slow down GIFs with very short delays, and Pointing sends 67 frames per second.
+    if (device->ir_recorded_times.empty() || now - device->ir_recorded_times.back() >= 30) {
+        device->ir_recorded_frames.emplace_back(image, image + device->ir_recorded_width * device->ir_recorded_height);
+        device->ir_recorded_times.push_back(now);
+    }
+    LeaveCriticalSection(&device->ir_config_lock);
+}
+
+// Returns the number of frames saved, or -1 if the file could not be written.
+int save_ir_recording(device_context *device, const std::wstring &path) {
+    std::vector<std::vector<u8>> frames;
+    std::vector<unsigned long long> times;
+    device->ir_recording = false;
+    EnterCriticalSection(&device->ir_config_lock);
+    frames.swap(device->ir_recorded_frames);
+    times.swap(device->ir_recorded_times);
+    LeaveCriticalSection(&device->ir_config_lock);
+    if (frames.empty())
+        return 0;
+
+    unsigned int palette[256];
+    for (int i = 0; i < 256; i++) {
+        switch (device->ir_color_mode) {
+            case 0: palette[i] = iron_palette[i]; break;
+            case 1: palette[i] = i << 16 | i << 8 | i; break;
+            case 2: palette[i] = i << 8; break;
+            default: palette[i] = i << 16; break;
+        }
+    }
+
+    const int width = 180, height = 240;
+    gif_writer gif(path, width, height, palette);
+    unsigned long long written_cs = 0;
+    for (size_t i = 0; i < frames.size(); i++) {
+        // Rounding against the start keeps the total length right.
+        unsigned long long until = i + 1 < times.size() ? times[i + 1] : times[i] + 80;
+        unsigned long long until_cs = (until - times[0] + 5) / 10;
+        gif.add_frame(upright_frame(frames[i], device->ir_recorded_width, device->ir_recorded_height, width, height),
+            (int)min(until_cs - written_cs, 65535ULL));
+        written_cs = until_cs;
+    }
+    return gif.finish() ? (int)frames.size() : -1;
+}
+
 int get_raw_ir_image(u8 mode, u8 show_status) {
     device_io_guard io_guard(current_device_context());
     std::stringstream ir_status;
@@ -1858,6 +1997,8 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
                     // Update Viewport
                     elapsed_time2 = max(1, (int)(sw->ElapsedMilliseconds - elapsed_time2));
                     FormJoy::myform1->setIRPictureWindow(buf_image, true);
+                    if (!initialization)
+                        record_ir_frame(current_device_context(), buf_image);
 
                     //debug
                     //printf("%02X Frag: Draw -------\n", got_frag_no);
