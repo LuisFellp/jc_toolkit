@@ -1,13 +1,28 @@
-# jctool-multi
+# Joy-Con Toolkit (community fork)
 
-`jctool-multi` is a multi-controller edition of
-[CTCaer's Joy-Con Toolkit](https://github.com/CTCaer/jc_toolkit).
+A fork of [CTCaer's Joy-Con Toolkit](https://github.com/CTCaer/jc_toolkit) for
+Windows. It combines bug fixes made here with features from other active forks.
+It is not an official release by CTCaer or Nintendo, and parts of it were
+written with the help of AI coding agents.
 
-This project was produced by modifying the original Joy-Con Toolkit with the
-assistance of AI coding agents. It is an independent community modification and
-is not an official release by CTCaer or Nintendo.
+## Fixed in this fork
 
-## Changes from the original project
+- Temperature on controllers with a newer motion sensor (it could show 176 C).
+- Firmware check when loading an SPI backup, which read the wrong address.
+- Left stick factory calibration: the Y maximum used the wrong byte (also
+  fixed by Morph1984 in CTCaer/jc_toolkit#42).
+- Failed battery, temperature and calibration reads are reported.
+
+## Merged from other forks
+
+- [luxzip/jctool-multi](https://github.com/luxzip/jctool-multi): up to four
+  controllers, the simulator, and verified SPI backups and writes.
+- [arpruss](https://github.com/arpruss/jc_toolkit): IR camera Pointing and
+  Cluster modes, as ported by [HelaFaye](https://github.com/HelaFaye/jc_toolkit).
+- [mas1850](https://github.com/mas1850/jc_toolkit): pastel color presets, also
+  ported by HelaFaye.
+
+## Multi-controller features
 
 - Connect and manage up to four Joy-Con or Pro Controller devices.
 - Keep per-device UI state and background tasks while switching slots.
@@ -35,6 +50,8 @@ a Full Restore.
 - Visual Studio Build Tools with the MSVC v141 toolset and C++/CLI support.
 - Microsoft .NET Framework 4.7.1 targeting pack.
 - Build the `Release|x86` solution configuration.
+- VS 2022 also works: pass `/p:PlatformToolset=v143` to MSBuild. The resulting
+  executable then needs the Visual C++ 2015-2022 x86 Redistributable.
 
 Runtime requirements for the resulting executable:
 
@@ -59,6 +76,9 @@ jctool.exe --simulate L,R,L,R
 
 `L`, `R`, and `P` represent Joy-Con (L), Joy-Con (R), and Pro Controller. The
 simulated devices exist only inside the Toolkit process.
+
+`jctool.exe --sim-self-test` checks reads, writes, backups and failure handling
+against the simulator. Exit code 0 means every check passed.
 
 ## Upstream references
 
