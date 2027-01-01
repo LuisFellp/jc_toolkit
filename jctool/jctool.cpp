@@ -268,7 +268,17 @@ int write_spi_data(u32 offset, const u16 write_len, u8* test_buf) {
     }
     check_result:
     // The ACK carries a status byte: 0x00 is success, 0x01 is write protected.
-    return buf[0xF] == 0x00 ? 0 : 1;
+    if (buf[0xF] != 0x00)
+        return 1;
+
+    // Read the data back. Retry, as an older reply for the same offset may still be queued.
+    u8 check_buf[0x1D];
+    for (int i = 0; i < 3; i++) {
+        if (get_spi_data(offset, write_len, check_buf) == 0 && memcmp(check_buf, test_buf, write_len) == 0)
+            return 0;
+        Sleep(20);
+    }
+    return 1;
 }
 
 
@@ -774,7 +784,7 @@ int button_test() {
     memset(factory_stick_cal, 0, 0x12);
     memset(user_stick_cal, 0, 0x16);
     memset(sensor_model, 0, 0x6);
-    memset(stick_model, 0, 0x12);
+    memset(stick_model, 0, sizeof(stick_model));
     memset(factory_sensor_cal, 0, 0x18);
     memset(user_sensor_cal, 0, 0x1A);
     memset(sensor_cal, 0, sizeof(sensor_cal));
@@ -782,13 +792,18 @@ int button_test() {
     memset(stick_cal_y_l, 0, sizeof(stick_cal_y_l));
     memset(stick_cal_x_r, 0, sizeof(stick_cal_x_r));
     memset(stick_cal_y_r, 0, sizeof(stick_cal_y_r));
-    get_spi_data(0x6020, 0x18, factory_sensor_cal);
-    get_spi_data(0x603D, 0x12, factory_stick_cal);
-    get_spi_data(0x6080, 0x6, sensor_model);
-    get_spi_data(0x6086, 0x12, stick_model);
-    get_spi_data(0x6098, 0x12, &stick_model[0x12]);
-    get_spi_data(0x8010, 0x16, user_stick_cal);
-    get_spi_data(0x8026, 0x1A, user_sensor_cal);
+    int error = get_spi_data(0x6020, 0x18, factory_sensor_cal);
+    error |= get_spi_data(0x603D, 0x12, factory_stick_cal);
+    error |= get_spi_data(0x6080, 0x6, sensor_model);
+    error |= get_spi_data(0x6086, 0x12, stick_model);
+    error |= get_spi_data(0x6098, 0x12, &stick_model[0x12]);
+    error |= get_spi_data(0x8010, 0x16, user_stick_cal);
+    error |= get_spi_data(0x8026, 0x1A, user_sensor_cal);
+    if (error) {
+        MessageBox::Show(L"Failed to read the calibration from the device!\n\nPlease try again.",
+            L"Error!", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+        return 1;
+    }
 
     // Analog Stick device parameters
     FormJoy::myform1->txtBox_devParameters->Text = String::Format(L"Flat surface ACC Offset:\r\n{0:X4} {1:X4} {2:X4}\r\n\r\n\r\nStick Parameters:\r\n{3:X3} {4:X3}\r\n{5:X2} (Deadzone)\r\n{6:X3} (Range ratio)",
@@ -823,7 +838,7 @@ int button_test() {
         stick_cal_x_l[0] = stick_cal_x_l[1] - ((factory_stick_cal[7] << 8) & 0xF00 | factory_stick_cal[6]);
         stick_cal_y_l[0] = stick_cal_y_l[1] - ((factory_stick_cal[8] << 4) | (factory_stick_cal[7] >> 4));
         stick_cal_x_l[2] = stick_cal_x_l[1] + ((factory_stick_cal[1] << 8) & 0xF00 | factory_stick_cal[0]);
-        stick_cal_y_l[2] = stick_cal_y_l[1] + ((factory_stick_cal[2] << 4) | (factory_stick_cal[2] >> 4));
+        stick_cal_y_l[2] = stick_cal_y_l[1] + ((factory_stick_cal[2] << 4) | (factory_stick_cal[1] >> 4));
         FormJoy::myform1->textBox_lstick_fcal->Text = String::Format(L"L Stick Factory:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
             stick_cal_x_l[1], stick_cal_y_l[1], stick_cal_x_l[0], stick_cal_y_l[0], stick_cal_x_l[2], stick_cal_y_l[2]);
     }

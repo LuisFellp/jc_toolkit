@@ -5818,7 +5818,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
         if (!enable_button_test) {
             this->btn_runBtnTest->Text = L"Turn off";
             enable_button_test = true;
-            button_test();
+            if (button_test()) {
+                this->btn_runBtnTest->Text = L"Turn on";
+                enable_button_test = false;
+            }
         }
         else {
             this->btn_runBtnTest->Text = L"Turn on";
