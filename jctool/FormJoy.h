@@ -3175,8 +3175,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->lbl_nfcHelp->Name = L"lbl_nfcHelp";
             this->lbl_nfcHelp->Size = System::Drawing::Size(203, 85);
             this->lbl_nfcHelp->TabIndex = 32;
-            this->lbl_nfcHelp->Text = L"Press Scan and try to touch some tags or NFC-enabled phone over the Joy-Con (R)\'s"
-                L" analog stick.\r\nWhen done, press stop.";
+            this->lbl_nfcHelp->Text = L"Press Scan and hold a tag, card or phone on the Joy-Con (R)\'s analog stick."
+                L" It vibrates when something is found.";
             // 
             // checkBox_enableLeftUserCal
             // 
@@ -4206,7 +4206,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->Name = L"FormJoy";
             this->SizeGripStyle = System::Windows::Forms::SizeGripStyle::Hide;
             this->StartPosition = System::Windows::Forms::FormStartPosition::CenterScreen;
-            this->Text = L"Joy-Con Toolkit v5.3.0 Multi-device";
+            this->Text = L"Joy-Con Toolkit v5.3.2 Multi-device";
             this->FormClosing += gcnew System::Windows::Forms::FormClosingEventHandler(this, &FormJoy::Form1_FormClosing);
             this->SizeChanged += gcnew System::EventHandler(this, &FormJoy::fixToolstripOverlap);
             this->grpBox_Color->ResumeLayout(false);
@@ -5262,9 +5262,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
         if (request->taskKind == DEVICE_TASK_NFC) {
             device->enable_nfc_scanning_state = false;
-            if (result > 0)
-                setSessionControlText(device->slot, L"txtBox_nfcUid",
-                    String::Format(L"NFC error {0}", result), false);
+            // 7 and 8 already explained themselves in the contents box.
+            if (result > 0 && result < 7)
+                setSessionControlText(device->slot, L"txtBox_NFCTag",
+                    String::Format(L"NFC error {0}. Try to scan again.", result), false);
         }
         if (request->taskKind == DEVICE_TASK_BUTTON_TEST)
             device->enable_button_test_state = false;

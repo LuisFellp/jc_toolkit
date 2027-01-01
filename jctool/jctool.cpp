@@ -2566,6 +2566,47 @@ int ir_sensor_config_live(ir_image_config &ir_cfg) {
 }
 
 
+// Three short pulses, so a tag can be found without looking at the screen.
+static void nfc_tag_found_rumble() {
+    const u8 pulse[4] = { 0xc2, 0xc8, 0x03, 0x72 };
+    const u8 neutral[4] = { 0x00, 0x01, 0x40, 0x40 };
+    u8 buf[49];
+
+    auto set_vibration = [&](u8 enabled) {
+        memset(buf, 0, sizeof(buf));
+        auto hdr = (brcm_hdr *)buf;
+        auto pkt = (brcm_cmd_01 *)(hdr + 1);
+        hdr->cmd = 0x01;
+        hdr->timer = timming_byte & 0xF;
+        timming_byte++;
+        memcpy(hdr->rumble_l, neutral, sizeof(neutral));
+        memcpy(hdr->rumble_r, neutral, sizeof(neutral));
+        pkt->subcmd = 0x48;
+        pkt->subcmd_arg.arg1 = enabled;
+        hid_write(handle, buf, sizeof(buf));
+        Sleep(40);
+    };
+
+    set_vibration(0x01);
+    for (int i = 0; i < 3 * 8; i++) {
+        const u8 *data = i % 8 < 5 ? pulse : neutral;
+        memset(buf, 0, sizeof(buf));
+        auto hdr = (brcm_hdr *)buf;
+        hdr->cmd = 0x10;
+        hdr->timer = timming_byte & 0xF;
+        timming_byte++;
+        memcpy(hdr->rumble_l, data, 4);
+        memcpy(hdr->rumble_r, data, 4);
+        hid_write(handle, buf, sizeof(*hdr));
+        Sleep(40);
+    }
+    set_vibration(0x00);
+
+    // Drop the reports queued meanwhile, or the next replies are hidden behind them.
+    u8 discard[0x170];
+    for (int i = 0; i < 128 && hid_read_timeout(handle, discard, sizeof(discard), 0) > 0; i++);
+}
+
 int nfc_tag_info() {
     device_io_guard io_guard(current_device_context());
     /////////////////////////////////////////////////////
@@ -2586,13 +2627,34 @@ int nfc_tag_info() {
     u8  tag_type = 0;
     u16 payload_size = 0;
     bool ntag_init_done = false;
+    bool tag_found = false;
+    int silent_polls = 0;
     int session_slot = current_device_context()->slot;
     auto set_session_text = [&](String^ control, String^ value, bool append) {
         FormJoy::myform1->setSessionControlText(session_slot, control, value, append);
     };
 
+    // The MCU answers every poll with an error until the failed polling is stopped.
+    auto stop_polling = [&]() {
+        u8 stop_buf[49];
+        memset(stop_buf, 0, sizeof(stop_buf));
+        auto hdr = (brcm_hdr *)stop_buf;
+        auto pkt = (brcm_cmd_01 *)(hdr + 1);
+        hdr->cmd = 0x11;
+        hdr->timer = timming_byte & 0xF;
+        timming_byte++;
+        pkt->subcmd = 0x02;
+        pkt->subcmd_arg.arg1 = 0x02;
+        stop_buf[14] = 0x08;
+        stop_buf[47] = mcu_crc8_calc(stop_buf + 11, 36);
+        hid_write(handle, stop_buf, output_buffer_length - 1);
+        Sleep(100);
+    };
+
     memset(tag_uid_buf, 0, sizeof(tag_uid_buf));
     memset(ntag_buffer, 0, sizeof(ntag_buffer));
+    set_session_text(L"txtBox_nfcUid", L"UID:\r\nType:", false);
+    set_session_text(L"txtBox_NFCTag", L"Searching...\r\n\r\nHold the tag on the right analog stick and move it slowly.", false);
 
     // Set input report to x31
     while (1) {
@@ -2823,9 +2885,13 @@ step6:
         res = hid_write(handle, buf, output_buffer_length - 1);
         int retries = 0;
         while (1) {
-            if (!enable_NFCScanning)
-                goto step7;
+            if (!enable_NFCScanning) {
+                set_session_text(L"txtBox_NFCTag", L"Scan stopped.", false);
+                goto step9;
+            }
             res = hid_read_timeout(handle, buf, sizeof(buf), 64);
+            if (res > 0)
+                silent_polls = 0;
             if (buf[0] == 0x31) {
                 // buf[49] == 0x2a: NFC MCU input report
                 // buf[50] shows when there's error?
@@ -2837,20 +2903,26 @@ step6:
                 // buf[63]: nfc tag Type
                 // buf[64]: size of following data and it's the last NFC header byte
                 if (buf[49] == 0x2a && *(u16*)&buf[50] == 0x0500 && buf[56] == 0x09) { // buf[56] == 0x09: Tag detected
-                    tag_uid_size = buf[64];
-                    set_session_text(L"txtBox_nfcUid", L"UID:  ", false);
+                    tag_uid_size = buf[64] < sizeof(tag_uid_buf) ? buf[64] : sizeof(tag_uid_buf);
+                    tag_type = buf[62]; // Save tag type
+                    tag_found = true;
+                    String^ uid_text = L"UID:  ";
                     for (int i = 0; i < tag_uid_size; i++) {
-                        if (i < tag_uid_size - 1) {
-                            tag_type = buf[62]; // Save tag type
-                            tag_uid_buf[i] = buf[65 + i]; // Save UID
-                            set_session_text(L"txtBox_nfcUid", String::Format("{0:X2}:", buf[65 + i]), true);
-                        }
-                        else {
-                            set_session_text(L"txtBox_nfcUid", String::Format("{0:X2}", buf[65 + i]), true);
-                        }
+                        tag_uid_buf[i] = buf[65 + i]; // Save UID
+                        uid_text += String::Format(i ? L":{0:X2}" : L"{0:X2}", buf[65 + i]);
                     }
-                    set_session_text(L"txtBox_nfcUid", String::Format("\r\nType: {0:s}", buf[62] == 0x2 ? "NTAG" : "MIFARE"), true);
+                    uid_text += tag_type == 0x2 ? L"\r\nType: NTAG" : L"\r\nType: Not an NTAG";
+                    set_session_text(L"txtBox_nfcUid", uid_text, false);
+                    if (tag_type != 0x2) {
+                        set_session_text(L"txtBox_NFCTag", L"Card, phone or other tag detected.\r\n\r\n"
+                            L"Only its UID can be read. Contents are available for NTAG213, 215 and 216.", false);
+                        goto step9;
+                    }
                     goto step7;
+                }
+                else if (buf[49] == 0x2a && buf[56] == 0x07) { // Polling failed
+                    stop_polling();
+                    break;
                 }
                 else if (buf[49] == 0x2a)
                     break;
@@ -2860,13 +2932,16 @@ step6:
                 break;
             }
         }
-        error_reading++;
-        if (error_reading > 100) {
+        // Keep searching until Stop, unless the controller itself goes silent.
+        if (++silent_polls > 30) {
             res_get = 7;
-            if (ntag_init_done)
-                set_session_text(L"txtBox_NFCTag", String::Format("Tag lost!"), false);
-            else
-                set_session_text(L"txtBox_NFCTag", String::Format("No Tag detected!"), false);
+            set_session_text(L"txtBox_NFCTag", L"The controller stopped responding.", false);
+            goto step9;
+        }
+        error_reading++;
+        if (ntag_init_done && error_reading > 100) {
+            res_get = 8;
+            set_session_text(L"txtBox_NFCTag", L"Tag lost! Hold it still and scan again.", false);
             goto step9;
         }
     }
@@ -3033,13 +3108,16 @@ step7:
         error_reading++;
         if (error_reading > 9) {
             res_get = 8;
-            if (buf[62] == 0x4)
-                set_session_text(L"txtBox_NFCTag", String::Format("Mifare reading is not supported for now.."), false);
+            set_session_text(L"txtBox_NFCTag", L"The tag was found, but its contents could not be read. Hold it still and scan again.", false);
             goto step9;
         }
     }
 
 step9:
+    if (tag_found)
+        nfc_tag_found_rumble();
+    error_reading = 0;
+
     // Disable MCU
     memset(buf, 0, sizeof(buf));
     auto hdr = (brcm_hdr *)buf;
