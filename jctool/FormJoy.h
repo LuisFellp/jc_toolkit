@@ -262,6 +262,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         {
             if (taskOverviewTimer)
                 taskOverviewTimer->Stop();
+            if (irDisplayTimer)
+                irDisplayTimer->Stop();
             if (components)
             {
                 delete components;
@@ -285,6 +287,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
     private: Panel^ taskOverviewPanel;
     private: Label^ taskOverviewTitle;
     private: System::Windows::Forms::Timer^ taskOverviewTimer;
+    private: System::Windows::Forms::Timer^ irDisplayTimer;
     private: array<Thread^>^ deviceWorkers;
     private: int handler_close;
     private: int option_is_on;
@@ -4546,6 +4549,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
         deviceStripPanel->BringToFront();
         taskOverviewPanel->BringToFront();
 
+        irDisplayTimer = gcnew System::Windows::Forms::Timer();
+        irDisplayTimer->Interval = 15;
+        irDisplayTimer->Tick += gcnew System::EventHandler(this, &FormJoy::irDisplayTimer_Tick);
+        irDisplayTimer->Start();
         taskOverviewTimer = gcnew System::Windows::Forms::Timer();
         taskOverviewTimer->Interval = 250;
         taskOverviewTimer->Tick += gcnew EventHandler(this, &FormJoy::taskOverviewTimer_Tick);
@@ -5020,27 +5027,33 @@ public ref class FormJoy : public System::Windows::Forms::Form
         updateCompactLayout(runningTasks);
     }
 
+    // Separate from the task overview, whose 250 ms tick would cap the IR stream at 4 FPS.
+    private: System::Void irDisplayTimer_Tick(System::Object^ sender, System::EventArgs^ e) {
+        if (shuttingDown || activeSlot < 0)
+            return;
+        Image^ latestIrImage = deviceUiStates[activeSlot]->irImage;
+        if (latestIrImage && this->pictureBoxIR->Image != latestIrImage) {
+            Image^ previousImage = this->pictureBoxIR->Image;
+            this->pictureBoxIR->Image = latestIrImage;
+            this->pictureBoxIR->ClientSize = System::Drawing::Size(240, 320);
+            bool cachedImage = false;
+            for (int i = 0; i < 4; ++i) {
+                if (deviceUiStates[i]->irImage == previousImage) {
+                    cachedImage = true;
+                    break;
+                }
+            }
+            if (previousImage && !cachedImage)
+                delete previousImage;
+        }
+    }
+
     private: System::Void taskOverviewTimer_Tick(System::Object^ sender, System::EventArgs^ e) {
         if (shuttingDown)
             return;
         refreshDeviceStatusUi();
         if (activeSlot >= 0) {
             device_context *device = get_device_slot(activeSlot);
-            Image^ latestIrImage = deviceUiStates[activeSlot]->irImage;
-            if (latestIrImage && this->pictureBoxIR->Image != latestIrImage) {
-                Image^ previousImage = this->pictureBoxIR->Image;
-                this->pictureBoxIR->Image = latestIrImage;
-                this->pictureBoxIR->ClientSize = System::Drawing::Size(240, 320);
-                bool cachedImage = false;
-                for (int i = 0; i < 4; ++i) {
-                    if (deviceUiStates[i]->irImage == previousImage) {
-                        cachedImage = true;
-                        break;
-                    }
-                }
-                if (previousImage && !cachedImage)
-                    delete previousImage;
-            }
             if (device && device->task_kind == DEVICE_TASK_RUMBLE) {
                 this->btn_vibPlay->Text = device->cancel_requested ? L"Stopping..." : L"Stop";
                 this->btn_vibPlay->Enabled = !device->cancel_requested;
@@ -5826,6 +5839,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         shuttingDown = true;
         if (taskOverviewTimer)
             taskOverviewTimer->Stop();
+        if (irDisplayTimer)
+            irDisplayTimer->Stop();
         for (int i = 0; i < 4; ++i) {
             device_context *device = get_device_slot(i);
             if (!device)

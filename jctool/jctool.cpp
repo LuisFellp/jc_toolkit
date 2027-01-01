@@ -1680,6 +1680,7 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
 
     int elapsed_time = 0;
     int elapsed_time2 = 0;
+    int last_partial_draw = 0;
     System::Diagnostics::Stopwatch^ sw = System::Diagnostics::Stopwatch::StartNew();
 
     u8 buf[49];
@@ -1792,12 +1793,19 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
                     set_session_text(L"lbl_IRStatus", gcnew String(ir_status.str().c_str()) +
                         (sw->ElapsedMilliseconds - elapsed_time).ToString() + "ms", false);
                     elapsed_time = sw->ElapsedMilliseconds;
+
+                    // A full frame takes up to 256 packets, so show the new rows while streaming.
+                    if (show_status == 2 && enable_IRVideoPhoto && !initialization &&
+                        got_frag_no != ir_max_frag_no && elapsed_time - last_partial_draw >= 60) {
+                        FormJoy::myform1->setIRPictureWindow(buf_image, true);
+                        last_partial_draw = elapsed_time;
+                    }
                 }
 
                 // Check if final fragment. Draw the frame.
                 if (got_frag_no == ir_max_frag_no || mode != 0x07) {
                     // Update Viewport
-                    elapsed_time2 = sw->ElapsedMilliseconds - elapsed_time2;
+                    elapsed_time2 = max(1, (int)(sw->ElapsedMilliseconds - elapsed_time2));
                     FormJoy::myform1->setIRPictureWindow(buf_image, true);
 
                     //debug
