@@ -23,6 +23,7 @@ using namespace CppWinFormJoy;
 
 #pragma comment(lib, "SetupAPI")
 #pragma comment(lib, "Cfgmgr32")
+#pragma comment(lib, "User32")
 
 bool enable_traffic_dump = false;
 bool check_connection_ok = true;
@@ -1064,6 +1065,34 @@ private:
     unsigned long long started_ms_;
 };
 
+// Finds worn buttons. A contact that opens for less than 40 ms (two or three reports)
+// between two presses is faster than a finger can repeat them.
+class button_bounce_meter {
+public:
+    void add(button_check_counts &counts, const u8 *buttons) {
+        LARGE_INTEGER counter, frequency;
+        QueryPerformanceCounter(&counter);
+        QueryPerformanceFrequency(&frequency);
+        double now = counter.QuadPart * 1000.0 / frequency.QuadPart;
+        for (int i = 0; i < 24; i++) {
+            bool down = (buttons[i / 8] >> (i % 8)) & 1;
+            if (down && !down_[i]) {
+                if (released_ms_[i] > 0 && now - released_ms_[i] < 40)
+                    counts.bounces[i]++;
+                else
+                    counts.presses[i]++;
+            }
+            else if (!down && down_[i])
+                released_ms_[i] = now;
+            down_[i] = down;
+        }
+    }
+
+private:
+    bool down_[24] = {};
+    double released_ms_[24] = {};
+};
+
 int button_test() {
     device_io_guard io_guard(current_device_context());
     int res;
@@ -1289,9 +1318,12 @@ int button_test() {
     // Input report loop
     device_context *device = current_device_context();
     stick_drift_meter drift;
+    button_bounce_meter bounce;
     while (enable_button_test) {
         res = hid_read_timeout(handle, buf_reply, sizeof(buf_reply), 200);
 
+        if (res > 12 && buf_reply[0] == 0x30 && device->button_check)
+            bounce.add(device->button_counts, &buf_reply[3]);
         if (device->drift_state == DRIFT_REQUESTED) {
             drift.start();
             device->drift_state = DRIFT_MEASURING;
@@ -2758,8 +2790,8 @@ int ir_sensor_config_live(ir_image_config &ir_cfg) {
 }
 
 
-// Three short pulses, so a tag can be found without looking at the screen.
-static void nfc_tag_found_rumble() {
+// Three short pulses, which are noticed without looking at the screen.
+static void notice_rumble() {
     const u8 pulse[4] = { 0xc2, 0xc8, 0x03, 0x72 };
     const u8 neutral[4] = { 0x00, 0x01, 0x40, 0x40 };
     u8 buf[49];
@@ -2797,6 +2829,19 @@ static void nfc_tag_found_rumble() {
     // Drop the reports queued meanwhile, or the next replies are hidden behind them.
     u8 discard[0x170];
     for (int i = 0; i < 128 && hid_read_timeout(handle, discard, sizeof(discard), 0) > 0; i++);
+}
+
+// Vibrates until canceled, for up to two minutes.
+int find_controller() {
+    device_context *device = current_device_context();
+    device_io_guard io_guard(device);
+    unsigned long long started = GetTickCount64();
+    while (!device->cancel_requested && GetTickCount64() - started < 120000) {
+        notice_rumble();
+        for (int i = 0; i < 8 && !device->cancel_requested; i++)
+            Sleep(50);
+    }
+    return 0;
 }
 
 int nfc_tag_info() {
@@ -3307,7 +3352,7 @@ step7:
 
 step9:
     if (tag_found)
-        nfc_tag_found_rumble();
+        notice_rumble();
     error_reading = 0;
 
     // Disable MCU

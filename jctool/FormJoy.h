@@ -248,6 +248,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
         // Final form window adjustments
         this->CenterToScreen();
         reset_window_option(true);
+        addMoreMenuItems();
         compactLayoutReady = true;
         refreshDeviceStatusUi();
 
@@ -276,6 +277,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
 #pragma region Class Variables
     private: int activeSlot;
     private: bool shuttingDown;
+    private: ToolStripMenuItem^ minimizeToTrayItem;
     private: Color normalSlotTextColor;
     private: int controllerPollTicks;
     private: unsigned long long batteryNextPollMs;
@@ -415,6 +417,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
     private: System::Windows::Forms::ToolStripMenuItem^  buttonTestToolStripMenuItem;
     private: System::Windows::Forms::Button^  btn_runBtnTest;
     private: System::Windows::Forms::Button^  btn_driftTest;
+    private: System::Windows::Forms::Button^  btn_checkButtons;
     private: System::Windows::Forms::GroupBox^  grpBox_StickCal;
     public:  System::Windows::Forms::TextBox^  textBox_lstick_ucal;
     public:  System::Windows::Forms::TextBox^  textBox_rstick_ucal;
@@ -654,6 +657,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->grpBox_ButtonTest = (gcnew System::Windows::Forms::GroupBox());
             this->btn_runBtnTest = (gcnew System::Windows::Forms::Button());
             this->btn_driftTest = (gcnew System::Windows::Forms::Button());
+            this->btn_checkButtons = (gcnew System::Windows::Forms::Button());
             this->grpBox_StickCal = (gcnew System::Windows::Forms::GroupBox());
             this->textBox_lstick_fcal = (gcnew System::Windows::Forms::TextBox());
             this->textBox_rstick_fcal = (gcnew System::Windows::Forms::TextBox());
@@ -2305,7 +2309,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->textBox_btn_test_subreply->Multiline = true;
             this->textBox_btn_test_subreply->Name = L"textBox_btn_test_subreply";
             this->textBox_btn_test_subreply->ReadOnly = true;
-            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 140);
+            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 120);
             this->textBox_btn_test_subreply->TabIndex = 35;
             this->textBox_btn_test_subreply->TabStop = false;
             this->textBox_btn_test_subreply->Text = L"Acc/meter (Raw/Cal):\r\nX: \r\nY: \r\nX: \r\n\r\nGyroscope (Raw/Cal):\r\nX: \r\nY: \r\nZ: ";
@@ -2315,6 +2319,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->grpBox_ButtonTest->BackColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(70)),
                 static_cast<System::Int32>(static_cast<System::Byte>(70)), static_cast<System::Int32>(static_cast<System::Byte>(70)));
             this->grpBox_ButtonTest->Controls->Add(this->btn_runBtnTest);
+            this->grpBox_ButtonTest->Controls->Add(this->btn_checkButtons);
             this->grpBox_ButtonTest->Controls->Add(this->btn_driftTest);
             this->grpBox_ButtonTest->Controls->Add(this->textBox_btn_test_reply);
             this->grpBox_ButtonTest->Controls->Add(this->textBox_btn_test_subreply);
@@ -2362,6 +2367,23 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->btn_driftTest->Text = L"Drift test";
             this->btn_driftTest->UseVisualStyleBackColor = false;
             this->btn_driftTest->Click += gcnew System::EventHandler(this, &FormJoy::btn_driftTest_Click);
+            // 
+            // btn_checkButtons
+            // 
+            this->btn_checkButtons->BackColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(85)), static_cast<System::Int32>(static_cast<System::Byte>(85)),
+                static_cast<System::Int32>(static_cast<System::Byte>(85)));
+            this->btn_checkButtons->FlatAppearance->BorderColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(85)),
+                static_cast<System::Int32>(static_cast<System::Byte>(85)), static_cast<System::Int32>(static_cast<System::Byte>(85)));
+            this->btn_checkButtons->FlatStyle = System::Windows::Forms::FlatStyle::Flat;
+            this->btn_checkButtons->Font = (gcnew System::Drawing::Font(L"Segoe UI Semibold", 9.75F, System::Drawing::FontStyle::Bold, System::Drawing::GraphicsUnit::Point,
+                static_cast<System::Byte>(161)));
+            this->btn_checkButtons->Location = System::Drawing::Point(15, 325);
+            this->btn_checkButtons->Name = L"btn_checkButtons";
+            this->btn_checkButtons->Size = System::Drawing::Size(190, 28);
+            this->btn_checkButtons->TabIndex = 36;
+            this->btn_checkButtons->Text = L"Check buttons";
+            this->btn_checkButtons->UseVisualStyleBackColor = false;
+            this->btn_checkButtons->Click += gcnew System::EventHandler(this, &FormJoy::btn_checkButtons_Click);
             // 
             // grpBox_StickCal
             // 
@@ -4277,7 +4299,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->Name = L"FormJoy";
             this->SizeGripStyle = System::Windows::Forms::SizeGripStyle::Hide;
             this->StartPosition = System::Windows::Forms::FormStartPosition::CenterScreen;
-            this->Text = L"Joy-Con Toolkit v5.3.4 Multi-device";
+            this->Text = L"Joy-Con Toolkit v5.3.5 Multi-device";
             this->FormClosing += gcnew System::Windows::Forms::FormClosingEventHandler(this, &FormJoy::Form1_FormClosing);
             this->SizeChanged += gcnew System::EventHandler(this, &FormJoy::fixToolstripOverlap);
             this->grpBox_Color->ResumeLayout(false);
@@ -4400,6 +4422,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
         if (task == DEVICE_TASK_BUTTON_TEST) return L"Button test";
         if (task == DEVICE_TASK_IR) return L"IR camera";
         if (task == DEVICE_TASK_NFC) return L"NFC scan";
+        if (task == DEVICE_TASK_FIND) return L"Finding";
         if (task == DEVICE_TASK_RESTORE) return L"Full restore";
         return L"";
     }
@@ -4575,10 +4598,14 @@ public ref class FormJoy : public System::Windows::Forms::Form
             ToolStripMenuItem^ identifyItem = gcnew ToolStripMenuItem(L"Identify controller");
             identifyItem->Tag = i;
             identifyItem->Click += gcnew EventHandler(this, &FormJoy::identifyDevice_Click);
+            ToolStripMenuItem^ findItem = gcnew ToolStripMenuItem(L"Find controller");
+            findItem->Tag = i;
+            findItem->Click += gcnew EventHandler(this, &FormJoy::findController_Click);
             ToolStripMenuItem^ renameItem = gcnew ToolStripMenuItem(L"Rename slot");
             renameItem->Tag = i;
             renameItem->Click += gcnew EventHandler(this, &FormJoy::renameDevice_Click);
             slotMenu->Items->Add(identifyItem);
+            slotMenu->Items->Add(findItem);
             slotMenu->Items->Add(renameItem);
             slotButton->ContextMenuStrip = slotMenu;
             deviceSlotButtons[i] = slotButton;
@@ -4979,6 +5006,42 @@ public ref class FormJoy : public System::Windows::Forms::Form
         selectDeviceSlot(safe_cast<int>(button->Tag));
     }
 
+    // Works for the controller of a slot menu, or for the current one from the More menu.
+    private: System::Void findController_Click(System::Object^ sender, System::EventArgs^ e) {
+        System::Object^ tag = safe_cast<ToolStripMenuItem^>(sender)->Tag;
+        int slot = tag ? safe_cast<int>(tag) : activeSlot;
+        device_context *device = get_device_slot(slot);
+        if (!device || !device->connected) {
+            MessageBox::Show(L"Only a connected controller can vibrate. Press a button on it to connect.",
+                L"Find controller", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
+        if (device->task_kind != DEVICE_TASK_NONE || handler_close != 0) {
+            MessageBox::Show(L"This controller is busy with " + taskTypeName(device->task_kind) + L".",
+                L"Controller busy", MessageBoxButtons::OK, MessageBoxIcon::Information);
+            return;
+        }
+        device->cancel_requested = false;
+        device->task_progress = 0;
+        device->task_result = 0;
+        device->task_started_ms = GetTickCount64();
+        device->task_total_ms = 120000;
+        device->task_kind = DEVICE_TASK_FIND;
+        DeviceTaskRequest^ request = gcnew DeviceTaskRequest();
+        request->nativeDevice = IntPtr(device);
+        request->taskKind = DEVICE_TASK_FIND;
+        Thread^ worker = gcnew Thread(gcnew ParameterizedThreadStart(this, &FormJoy::genericDeviceTaskWorker));
+        worker->IsBackground = true;
+        worker->Name = String::Format(L"Find Device {0}", slot + 1);
+        deviceWorkers[slot] = worker;
+        worker->Start(request);
+
+        MessageBox::Show(String::Format(L"{0} is vibrating, for up to 2 minutes.\n\nClick OK when you find it.",
+            deviceTypeName(device->device_type)), L"Find controller", MessageBoxButtons::OK, MessageBoxIcon::Information);
+        if (device->task_kind == DEVICE_TASK_FIND)
+            device->cancel_requested = true;
+    }
+
     private: System::Void identifyDevice_Click(System::Object^ sender, System::EventArgs^ e) {
         ToolStripMenuItem^ item = safe_cast<ToolStripMenuItem^>(sender);
         int slot = safe_cast<int>(item->Tag);
@@ -5152,6 +5215,11 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
     }
 
+    // False while a message box is open. Unlike CanFocus, it stays true in the tray.
+    private: bool windowAcceptsInput() {
+        return IsWindowEnabled(static_cast<HWND>(this->Handle.ToPointer())) != 0;
+    }
+
     // Follows controllers that connect or disconnect, like pressing Refresh.
     private: System::Void detectControllerChanges() {
         if (++controllerPollTicks < 8) // Every 2 seconds
@@ -5170,7 +5238,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             return;
         }
         // Not behind a message box or during a restore. It is retried on the next poll.
-        if (handler_close != 0 || !this->CanFocus)
+        if (handler_close != 0 || !windowAcceptsInput())
             return;
         pendingControllerPaths = nullptr;
         bool firstReading = knownControllerPaths == nullptr;
@@ -5202,6 +5270,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
         pollBatteries();
         showDriftResults();
         refreshDeviceStatusUi();
+        updateTrayText();
+        hideMinimizedWindow();
         if (activeSlot >= 0) {
             device_context *device = get_device_slot(activeSlot);
             if (device && device->task_kind == DEVICE_TASK_RUMBLE) {
@@ -5407,6 +5477,8 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 result = button_test();
             else if (request->taskKind == DEVICE_TASK_NFC)
                 result = nfc_tag_info();
+            else if (request->taskKind == DEVICE_TASK_FIND)
+                result = find_controller();
         }
         catch (...) {
             result = 1;
@@ -5854,12 +5926,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
         if (percent > 15 || state->batteryLow)
             return;
         state->batteryLow = true;
-        if (!batteryNotice) {
-            batteryNotice = gcnew System::Windows::Forms::NotifyIcon();
-            batteryNotice->Icon = this->Icon;
-            batteryNotice->Text = L"Joy-Con Toolkit";
-        }
-        batteryNotice->Visible = true;
+        showTrayIcon();
         String^ name = String::IsNullOrWhiteSpace(state->customName)
             ? deviceTypeName(get_device_slot(slot)->device_type) : state->customName;
         batteryNotice->ShowBalloonTip(10000, L"Low battery",
@@ -5875,7 +5942,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             interval = Convert::ToUInt64(simulatedInterval);
         if (batteryNextPollMs == 0)
             batteryNextPollMs = now + min(interval, 5000ULL); // Also fills in the controllers not opened yet
-        if (now < batteryNextPollMs || handler_close != 0 || !this->CanFocus)
+        if (now < batteryNextPollMs || handler_close != 0 || !windowAcceptsInput())
             return;
         batteryNextPollMs = now + interval;
         device_context *previous = current_device_context();
@@ -5917,6 +5984,92 @@ public ref class FormJoy : public System::Windows::Forms::Form
         else if (batt_volt > 0x657)
             batt_percent = 100;
         return batt_percent;
+    }
+
+    private: System::Void showTrayIcon() {
+        if (!batteryNotice) {
+            batteryNotice = gcnew System::Windows::Forms::NotifyIcon();
+            batteryNotice->Icon = this->Icon;
+            batteryNotice->Text = L"Joy-Con Toolkit";
+            batteryNotice->DoubleClick += gcnew EventHandler(this, &FormJoy::trayOpen_Click);
+            System::Windows::Forms::ContextMenuStrip^ menu = gcnew System::Windows::Forms::ContextMenuStrip();
+            menu->Items->Add(L"Open", nullptr, gcnew EventHandler(this, &FormJoy::trayOpen_Click));
+            menu->Items->Add(L"Exit", nullptr, gcnew EventHandler(this, &FormJoy::trayExit_Click));
+            batteryNotice->ContextMenuStrip = menu;
+        }
+        batteryNotice->Visible = true;
+    }
+
+    private: System::Void updateTrayText() {
+        if (!batteryNotice || !batteryNotice->Visible)
+            return;
+        String^ text = L"";
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            if (!device || !device->connected)
+                continue;
+            String^ battery = deviceUiStates[i]->batteryText;
+            int dash = battery ? battery->LastIndexOf(L'-') : -1;
+            String^ type = device->device_type == 1 ? L"L" : (device->device_type == 2 ? L"R" : L"Pro");
+            text += String::Format(L"{0}{1} {2}", text->Length ? L",  " : L"", type,
+                dash >= 0 ? battery->Substring(dash + 1)->Trim() : L"--");
+        }
+        text = L"Joy-Con Toolkit\n" + (text->Length ? text : L"No controllers"); // At most 63 characters
+        if (batteryNotice->Text != text)
+            batteryNotice->Text = text;
+    }
+
+    private: System::Void trayOpen_Click(System::Object^ sender, System::EventArgs^ e) {
+        this->Show();
+        this->WindowState = FormWindowState::Normal;
+        this->Activate();
+    }
+
+    private: System::Void trayExit_Click(System::Object^ sender, System::EventArgs^ e) {
+        trayOpen_Click(sender, e); // A running task asks before closing
+        this->Close();
+    }
+
+    // Called by the timer. Hiding while Windows is still minimizing would be undone by it.
+    private: System::Void hideMinimizedWindow() {
+        if (this->Visible && this->WindowState == FormWindowState::Minimized &&
+            minimizeToTrayItem && minimizeToTrayItem->Checked && windowAcceptsInput())
+            this->Hide();
+    }
+
+    private: std::wstring settingsPath() {
+        String^ path = Path::Combine(Path::GetDirectoryName(Application::ExecutablePath), L"jctool_settings.ini");
+        pin_ptr<const wchar_t> nativePath = PtrToStringChars(path);
+        return std::wstring(nativePath);
+    }
+
+    private: System::Void minimizeToTray_Click(System::Object^ sender, System::EventArgs^ e) {
+        minimizeToTrayItem->Checked = !minimizeToTrayItem->Checked;
+        WritePrivateProfileStringW(L"window", L"minimize_to_tray", minimizeToTrayItem->Checked ? L"1" : L"0",
+            settingsPath().c_str());
+        if (minimizeToTrayItem->Checked)
+            showTrayIcon();
+        else if (batteryNotice)
+            batteryNotice->Visible = false;
+    }
+
+    private: ToolStripMenuItem^ addMoreMenuItem(String^ text, EventHandler^ click) {
+        ToolStripMenuItem^ item = gcnew ToolStripMenuItem(text);
+        item->BackColor = this->aboutToolStripMenuItem->BackColor;
+        item->ForeColor = this->aboutToolStripMenuItem->ForeColor;
+        item->Click += click;
+        this->menuToolStripMenuItem->DropDownItems->Insert(
+            this->menuToolStripMenuItem->DropDownItems->IndexOf(this->aboutToolStripMenuItem), item);
+        return item;
+    }
+
+    private: System::Void addMoreMenuItems() {
+        addMoreMenuItem(L"Find controller", gcnew EventHandler(this, &FormJoy::findController_Click));
+        minimizeToTrayItem = addMoreMenuItem(L"Minimize to tray", gcnew EventHandler(this, &FormJoy::minimizeToTray_Click));
+        minimizeToTrayItem->Checked =
+            GetPrivateProfileIntW(L"window", L"minimize_to_tray", 0, settingsPath().c_str()) != 0;
+        if (minimizeToTrayItem->Checked)
+            showTrayIcon();
     }
 
     private: System::Void update_battery() {
@@ -6158,7 +6311,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->txtBox_devParameters->Size  = System::Drawing::Size(135, 185);
             this->txtBox_devParameters2->Size = System::Drawing::Size(140, 130);
             this->textBox_btn_test_reply->Size    = System::Drawing::Size(205, 172);
-            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 140);
+            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 120);
 
             this->btn_runBtnTest->Text = L"Turn on";
             option_is_on = 5;
@@ -7485,6 +7638,75 @@ public ref class FormJoy : public System::Windows::Forms::Form
         vib_converted = 0;
     }
 
+    private: static String^ buttonName(int bit) {
+        array<String^>^ names = {
+            L"Y", L"X", L"B", L"A", L"SR (right)", L"SL (right)", L"R", L"ZR",
+            L"Minus", L"Plus", L"R stick click", L"L stick click", L"Home", L"Capture", nullptr, nullptr,
+            L"Down", L"Up", L"Right", L"Left", L"SR (left)", L"SL (left)", L"L", L"ZL" };
+        return names[bit];
+    }
+
+    private: static bool controllerHasButton(int deviceType, int bit) {
+        bool rail = bit == 4 || bit == 5 || bit == 20 || bit == 21;
+        bool left = bit >= 16 || bit == 8 || bit == 11 || bit == 13;
+        if (bit == 14 || bit == 15)
+            return false;
+        if (deviceType == 3)
+            return !rail;
+        return left == (deviceType == 1);
+    }
+
+    private: System::Void btn_checkButtons_Click(System::Object^  sender, System::EventArgs^  e) {
+        device_context *device = current_device_context();
+        bool wasRunning = device && device->task_kind == DEVICE_TASK_BUTTON_TEST;
+        if (!wasRunning && check_if_connected())
+            return;
+        if (!device || device->cancel_requested && wasRunning)
+            return;
+        device->button_check = false;
+        device->button_counts = button_check_counts();
+        device->button_check = true;
+        if (!wasRunning)
+            btn_runBtnTest_Click(sender, e);
+        MessageBox::Show(L"Press every button about 5 times, and hold each one for a second.\n\nClick OK when you are done.",
+            L"Check buttons", MessageBoxButtons::OK, MessageBoxIcon::Information);
+        bool completed = device->connected && device->task_kind == DEVICE_TASK_BUTTON_TEST;
+        device->button_check = false;
+        button_check_counts counts = device->button_counts;
+        if (!wasRunning && completed) {
+            device->cancel_requested = true;
+            device->enable_button_test_state = false;
+        }
+        if (!completed) {
+            MessageBox::Show(L"The controller disconnected or the test failed. Try again.",
+                L"Check buttons", MessageBoxButtons::OK, MessageBoxIcon::Warning);
+            return;
+        }
+
+        String^ failing = L"";
+        String^ good = L"";
+        String^ untested = L"";
+        for (int i = 0; i < 24; ++i) {
+            if (!controllerHasButton(device->device_type, i))
+                continue;
+            if (counts.bounces[i] > 0)
+                failing += String::Format(L"\n    {0}: {1} in {2} presses", buttonName(i), counts.bounces[i], counts.presses[i]);
+            else if (counts.presses[i] > 0)
+                good += (good->Length ? L", " : L"") + buttonName(i);
+            else
+                untested += (untested->Length ? L", " : L"") + buttonName(i);
+        }
+        String^ message = failing->Length
+            ? L"Contact lost for an instant (repeat the check to confirm):" + failing
+            : L"No failing button was found.";
+        if (good->Length)
+            message += L"\n\nGood: " + good;
+        if (untested->Length)
+            message += L"\n\nNo press detected: " + untested;
+        MessageBox::Show(message, L"Check buttons", MessageBoxButtons::OK,
+            failing->Length ? MessageBoxIcon::Warning : MessageBoxIcon::Information);
+    }
+
     private: System::Void btn_driftTest_Click(System::Object^  sender, System::EventArgs^  e) {
         device_context *device = current_device_context();
         bool testRunning = device && device->task_kind == DEVICE_TASK_BUTTON_TEST;
@@ -7781,7 +8003,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->txtBox_devParameters2->Size = System::Drawing::Size(140, 130);
 
             this->textBox_btn_test_reply->Size = System::Drawing::Size(205, 172);
-            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 140);
+            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 120);
 
             this->btn_runBtnTest->Text = L"Turn on";
             option_is_on = 5;
@@ -7816,7 +8038,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->txtBox_devParameters2->Size = System::Drawing::Size(140, 130);
 
             this->textBox_btn_test_reply->Size = System::Drawing::Size(205, 172);
-            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 140);
+            this->textBox_btn_test_subreply->Size = System::Drawing::Size(205, 120);
 
             this->btn_runBtnTest->Text = L"Turn on";
             option_is_on = 5;

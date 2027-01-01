@@ -137,6 +137,7 @@ extern int get_raw_ir_image(u8 mode, u8 show_status);
 extern int ir_sensor(ir_image_config &ir_cfg);
 extern int ir_sensor_config_live(ir_image_config &ir_cfg);
 extern int nfc_tag_info();
+extern int find_controller();
 struct device_context;
 extern void start_ir_recording(device_context *device);
 extern int save_ir_recording(device_context *device, const std::wstring &path);
@@ -149,7 +150,8 @@ enum device_task_kind {
     DEVICE_TASK_BUTTON_TEST,
     DEVICE_TASK_IR,
     DEVICE_TASK_NFC,
-    DEVICE_TASK_RESTORE
+    DEVICE_TASK_RESTORE,
+    DEVICE_TASK_FIND
 };
 
 enum stick_drift_state { DRIFT_IDLE = 0, DRIFT_REQUESTED, DRIFT_MEASURING, DRIFT_DONE };
@@ -162,6 +164,12 @@ struct stick_drift_result {
     float offset_x;
     float offset_y;
     float wobble;
+};
+
+// Counted by the button test loop for each of the 24 button bits of the input report.
+struct button_check_counts {
+    int presses[24];
+    int bounces[24];
 };
 
 struct device_context {
@@ -208,6 +216,9 @@ struct device_context {
     std::atomic<int> drift_state;
     stick_drift_result drift_result[2];
 
+    std::atomic<bool> button_check;
+    button_check_counts button_counts;
+
     device_context()
         : slot(-1), device_type(0), product_id(0), hid_handle(nullptr),
           connected(false), present(false), initialized(false), cancel_requested(false),
@@ -218,7 +229,8 @@ struct device_context {
           packet_counter(0), ir_max_fragment(0), ir_image_width(0), ir_image_height(0),
           ir_color_mode(0), ir_exposure(0), pending_ir_config{}, pending_ir_config_update(false),
           ir_recording(false), ir_recording_started_ms(0), ir_recorded_width(0), ir_recorded_height(0),
-          drift_state(DRIFT_IDLE), drift_result{} {
+          drift_state(DRIFT_IDLE), drift_result{},
+          button_check(false), button_counts{} {
         InitializeCriticalSection(&io_lock);
         InitializeCriticalSection(&ir_config_lock);
     }

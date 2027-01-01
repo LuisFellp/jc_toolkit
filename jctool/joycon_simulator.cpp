@@ -305,7 +305,7 @@ static int device_index(const jc_sim_device *device) {
     return (int)(device - simulator_devices);
 }
 
-// JCTOOL_SIM_FAULT: write-protect, write-corrupt or no-reply.
+// JCTOOL_SIM_FAULT: write-protect, write-corrupt, no-reply or button-bounce.
 static BOOL fault_active(const wchar_t *name) {
     wchar_t value[32];
     DWORD length = GetEnvironmentVariableW(L"JCTOOL_SIM_FAULT", value, _countof(value));
@@ -406,6 +406,17 @@ static size_t make_input_report(jc_sim_handle *handle) {
     encode_stick_pair(handle->pending + 6, 0x800, 0x800);
     encode_stick_pair(handle->pending + 9, 0x800, 0x800);
     write_u16(handle->pending + 17, 0x4000);
+    if (fault_active(L"button-bounce")) {
+        // Once per second: A loses contact for 15 ms while held, and B is pressed normally.
+        LARGE_INTEGER counter, frequency;
+        QueryPerformanceCounter(&counter);
+        QueryPerformanceFrequency(&frequency);
+        int ms = (int)(counter.QuadPart * 1000 / frequency.QuadPart % 1000);
+        if (ms < 200 || (ms >= 215 && ms < 400))
+            handle->pending[3] |= 0x08;
+        if (ms >= 500 && ms < 700)
+            handle->pending[3] |= 0x04;
+    }
     handle->pending_length = 49;
     return handle->pending_length;
 }
@@ -414,6 +425,11 @@ int jc_simulator_read_timeout(void *opaque_handle, unsigned char *data, size_t l
     jc_sim_handle *handle = (jc_sim_handle *)opaque_handle;
     if (!handle || !handle->device || (!data && length > 0))
         return -1;
+
+    // Input reports come every 15 ms, as on a real controller. Without the wait, a test that
+    // shows them floods the window with updates until it fails.
+    if (handle->pending_length == 0 && milliseconds > 0 && handle->input_mode >= 0x30 && handle->input_mode <= 0x3F)
+        Sleep(milliseconds < 15 ? milliseconds : 15);
 
     EnterCriticalSection(&handle->device->lock);
     if (handle->pending_length == 0 && handle->input_mode >= 0x30 && handle->input_mode <= 0x3F)
