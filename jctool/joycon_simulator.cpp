@@ -305,6 +305,13 @@ static int device_index(const jc_sim_device *device) {
     return (int)(device - simulator_devices);
 }
 
+// JCTOOL_SIM_FAULT: write-protect, write-corrupt or no-reply.
+static BOOL fault_active(const wchar_t *name) {
+    wchar_t value[32];
+    DWORD length = GetEnvironmentVariableW(L"JCTOOL_SIM_FAULT", value, _countof(value));
+    return length > 0 && length < _countof(value) && _wcsicmp(value, name) == 0;
+}
+
 int jc_simulator_write(void *opaque_handle, const unsigned char *data, size_t length) {
     jc_sim_handle *handle = (jc_sim_handle *)opaque_handle;
     if (!handle || !handle->device || !data || length == 0)
@@ -355,16 +362,28 @@ int jc_simulator_write(void *opaque_handle, const unsigned char *data, size_t le
             size_t available = offset < JC_SIM_SPI_SIZE ? JC_SIM_SPI_SIZE - offset : 0;
             size_t count = requested < available ? requested : available;
             if (count > length - 16) count = length - 16;
-            if (count > 0)
+            if (fault_active(L"write-protect")) {
+                handle->pending[15] = 0x01;
+                count = 0;
+            }
+            if (count > 0) {
                 memcpy(handle->device->spi + offset, data + 16, count);
+                if (fault_active(L"write-corrupt"))
+                    handle->device->spi[offset] ^= 0x01;
+            }
         }
         else if (subcommand == 0x43) {
-            if (length > 12 && data[11] == 0x10)
+            // Slots 1 and 3 model the older IMU (16 LSB/C), slots 2 and 4 the newer one (256 LSB/C). Both read 35 C.
+            BOOL older_imu = device_index(handle->device) % 2 == 0;
+            unsigned char reg = length > 12 ? data[11] : 0;
+            handle->pending[15] = reg;
+            handle->pending[16] = length > 12 ? data[12] : 0;
+            if (reg == 0x0F)
+                handle->pending[17] = older_imu ? 0x69 : 0x6A;
+            else if (reg == 0x10)
                 handle->pending[17] = 0x10;
-            else {
-                handle->pending[17] = 0x00;
-                handle->pending[18] = 0x00;
-            }
+            else if (reg == 0x20)
+                write_u16(handle->pending + 17, older_imu ? 160 : 2560);
         }
         else if (subcommand == 0x50) {
             write_u16(handle->pending + 15, battery_voltage(handle->device->battery_percent));
@@ -373,6 +392,8 @@ int jc_simulator_write(void *opaque_handle, const unsigned char *data, size_t le
     else {
         handle->pending_length = 0;
     }
+    if (fault_active(L"no-reply"))
+        handle->pending_length = 0;
     LeaveCriticalSection(&handle->device->lock);
     return (int)length;
 }

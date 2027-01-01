@@ -3289,6 +3289,67 @@ static int simulator_self_test() {
     return simulated_count == 4 ? 0 : 40 + simulated_count;
 }
 
+// Exercises the failure paths that can't be provoked safely on real hardware.
+static int simulator_fault_self_test() {
+    refresh_device_sessions();
+    int result = 0;
+    for (int i = 0; i < 4 && result == 0; ++i) {
+        device_context *device = get_device_slot(i);
+        if (!device || device->path.find("jctool-sim://") != 0)
+            return 100;
+        set_thread_device_context(device);
+
+        u8 temp[3] = {};
+        bool older_imu = i % 2 == 0;
+        if (get_temperature(temp) != 0 || temp[2] != (older_imu ? 0x69 : 0x6A) ||
+            (temp[0] | temp[1] << 8) != (older_imu ? 160 : 2560)) {
+            result = 101;
+            break;
+        }
+
+        u8 original[12] = {};
+        u8 changed[12] = {};
+        u8 readback[12] = {};
+        if (get_spi_data(0x6050, sizeof(original), original) != 0) {
+            result = 102;
+            break;
+        }
+        for (int j = 0; j < 12; j++)
+            changed[j] = original[j] ^ 0x55;
+
+        Environment::SetEnvironmentVariable(L"JCTOOL_SIM_FAULT", L"write-protect");
+        if (write_spi_data(0x6050, sizeof(changed), changed) == 0)
+            result = 103;
+        Environment::SetEnvironmentVariable(L"JCTOOL_SIM_FAULT", L"write-corrupt");
+        if (result == 0 && write_spi_data(0x6050, sizeof(changed), changed) == 0)
+            result = 104;
+        Environment::SetEnvironmentVariable(L"JCTOOL_SIM_FAULT", L"no-reply");
+        u8 batt[3] = {};
+        if (result == 0 && (get_spi_data(0x6050, sizeof(readback), readback) == 0 ||
+            get_battery(batt) == 0 || get_temperature(temp) == 0))
+            result = 105;
+        if (result == 0 && i == 0) {
+            char temp_path[MAX_PATH] = {};
+            char temp_file[MAX_PATH] = {};
+            if (GetTempPathA(MAX_PATH, temp_path) == 0 || GetTempFileNameA(temp_path, "jct", 0, temp_file) == 0)
+                result = 106;
+            else {
+                cancel_spi_dump = false;
+                if (dump_spi(temp_file) == 0)
+                    result = 107;
+                DeleteFileA(temp_file);
+            }
+        }
+        Environment::SetEnvironmentVariable(L"JCTOOL_SIM_FAULT", nullptr);
+        if (result == 0 && (write_spi_data(0x6050, sizeof(original), original) != 0 ||
+            get_spi_data(0x6050, sizeof(readback), readback) != 0 || memcmp(original, readback, 12) != 0))
+            result = 108;
+    }
+    Environment::SetEnvironmentVariable(L"JCTOOL_SIM_FAULT", nullptr);
+    close_device_sessions();
+    return result;
+}
+
 static int simulator_safe_write_self_test() {
     refresh_device_sessions();
     int simulated_count = 0;
@@ -3423,6 +3484,8 @@ int Main(array<String^>^ args) {
 
     if (run_simulator_test) {
         int result = simulator_self_test();
+        if (result == 0)
+            result = simulator_fault_self_test();
         return result == 0 ? simulator_safe_write_self_test() : result;
     }
 
