@@ -274,6 +274,9 @@ public ref class FormJoy : public System::Windows::Forms::Form
 #pragma region Class Variables
     private: int activeSlot;
     private: bool shuttingDown;
+    private: int controllerPollTicks;
+    private: String^ knownControllerPaths;
+    private: String^ pendingControllerPaths;
     private: bool restoringDeviceUi;
     private: bool compactLayoutReady;
     private: String^ validated_backup_hash;
@@ -489,6 +492,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
     private: System::Windows::Forms::CheckBox^  chkBox_IRStrobe;
     private: System::Windows::Forms::CheckBox^  chkBox_IRFlashlight;
     private: System::Windows::Forms::CheckBox^  chkBox_IRSelfie;
+    private: System::Windows::Forms::CheckBox^  chkBox_IRHalfFrame;
     private: System::Windows::Forms::CheckBox^  chkBox_IRDenoise;
     private: System::Windows::Forms::NumericUpDown^  numeric_IRDenoiseEdgeSmoothing;
     private: System::Windows::Forms::NumericUpDown^  numeric_IRDenoiseColorInterpolation;
@@ -725,6 +729,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->lbl_IRDenoise1 = (gcnew System::Windows::Forms::Label());
             this->lbl_IRCustomReg = (gcnew System::Windows::Forms::Label());
             this->chkBox_IRSelfie = (gcnew System::Windows::Forms::CheckBox());
+            this->chkBox_IRHalfFrame = (gcnew System::Windows::Forms::CheckBox());
             this->grpBox_editCalModel = (gcnew System::Windows::Forms::GroupBox());
             this->lbl_editStickDevHelp = (gcnew System::Windows::Forms::Label());
             this->grpBox_CalUserAcc = (gcnew System::Windows::Forms::GroupBox());
@@ -3522,6 +3527,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->grpBox_IRSettings->Controls->Add(this->grpBox_IRSettingsDenoise);
             this->grpBox_IRSettings->Controls->Add(this->lbl_IRCustomReg);
             this->grpBox_IRSettings->Controls->Add(this->chkBox_IRSelfie);
+            this->grpBox_IRSettings->Controls->Add(this->chkBox_IRHalfFrame);
             this->grpBox_IRSettings->Controls->Add(this->trackBar_IRGain);
             this->grpBox_IRSettings->Controls->Add(this->btn_IRConfigLive);
             this->grpBox_IRSettings->Controls->Add(this->grpBox_IRRes);
@@ -3803,6 +3809,21 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->chkBox_IRSelfie->Size = System::Drawing::Size(195, 21);
             this->chkBox_IRSelfie->TabIndex = 45;
             this->chkBox_IRSelfie->Text = L"Selfie mode\r\n(flip)";
+            // 
+            // chkBox_IRHalfFrame
+            // 
+            this->chkBox_IRHalfFrame->CheckAlign = System::Drawing::ContentAlignment::MiddleRight;
+            this->chkBox_IRHalfFrame->Font = (gcnew System::Drawing::Font(L"Segoe UI", 9.75F, System::Drawing::FontStyle::Regular, System::Drawing::GraphicsUnit::Point,
+                static_cast<System::Byte>(161)));
+            this->chkBox_IRHalfFrame->ForeColor = System::Drawing::Color::FromArgb(static_cast<System::Int32>(static_cast<System::Byte>(251)), static_cast<System::Int32>(static_cast<System::Byte>(251)),
+                static_cast<System::Int32>(static_cast<System::Byte>(251)));
+            this->chkBox_IRHalfFrame->Location = System::Drawing::Point(109, 216);
+            this->chkBox_IRHalfFrame->Margin = System::Windows::Forms::Padding(0);
+            this->chkBox_IRHalfFrame->Name = L"chkBox_IRHalfFrame";
+            this->chkBox_IRHalfFrame->RightToLeft = System::Windows::Forms::RightToLeft::No;
+            this->chkBox_IRHalfFrame->Size = System::Drawing::Size(156, 21);
+            this->chkBox_IRHalfFrame->TabIndex = 46;
+            this->chkBox_IRHalfFrame->Text = L"Half frame (2x FPS)";
             // 
             // grpBox_editCalModel
             // 
@@ -4206,7 +4227,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
             this->Name = L"FormJoy";
             this->SizeGripStyle = System::Windows::Forms::SizeGripStyle::Hide;
             this->StartPosition = System::Windows::Forms::FormStartPosition::CenterScreen;
-            this->Text = L"Joy-Con Toolkit v5.3.2 Multi-device";
+            this->Text = L"Joy-Con Toolkit v5.3.3 Multi-device";
             this->FormClosing += gcnew System::Windows::Forms::FormClosingEventHandler(this, &FormJoy::Form1_FormClosing);
             this->SizeChanged += gcnew System::EventHandler(this, &FormJoy::fixToolstripOverlap);
             this->grpBox_Color->ResumeLayout(false);
@@ -4785,6 +4806,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
     private: System::Void refreshAllDeviceCaches(int preferredSlot) {
+        refreshAllDeviceCaches(preferredSlot, false);
+    }
+
+    private: System::Void refreshAllDeviceCaches(int preferredSlot, bool onlyNewDevices) {
         int firstConnectedSlot = -1;
         this->SuspendLayout();
         deviceStripPanel->SuspendLayout();
@@ -4794,7 +4819,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 continue;
             if (firstConnectedSlot < 0)
                 firstConnectedSlot = i;
-            if (device->task_kind != DEVICE_TASK_NONE)
+            if (device->task_kind != DEVICE_TASK_NONE || (onlyNewDevices && device->initialized))
                 continue;
 
             activeSlot = i;
@@ -4868,8 +4893,30 @@ public ref class FormJoy : public System::Windows::Forms::Form
             deviceStripPanel->Right <= this->ClientSize.Width &&
             taskOverviewPanel->Top - this->grpBox_Color->Bottom <= 20 &&
             this->toolStrip1->Top - taskOverviewPanel->Bottom <= 20 && slotSwitchStable;
+        bool followsControllers = runHotplugSelfTest();
         this->Hide();
-        return compact;
+        return compact && followsControllers;
+    }
+
+    // The fourth simulated controller leaves while selected, and then comes back.
+    private: bool runHotplugSelfTest() {
+        selectDeviceSlot(3);
+        for (int step = 0; step < 2; ++step) {
+            bool present = step == 1;
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATORS", present ? L"L,R,P,L" : L"L,R,P");
+            for (int i = 0; i < 24; ++i)
+                detectControllerChanges();
+            device_context *device = get_device_slot(3);
+            if (!device || device->connected != present || activeSlot < 0 || (!present && activeSlot == 3))
+                return false;
+            if (present && !device->initialized)
+                return false;
+            for (int i = 0; i < 3; ++i) {
+                if (!get_device_slot(i)->connected)
+                    return false;
+            }
+        }
+        return true;
     }
 
     private: System::Void deviceSlot_Click(System::Object^ sender, System::EventArgs^ e) {
@@ -5048,9 +5095,53 @@ public ref class FormJoy : public System::Windows::Forms::Form
         }
     }
 
+    // Follows controllers that connect or disconnect, like pressing Refresh.
+    private: System::Void detectControllerChanges() {
+        if (++controllerPollTicks < 8) // Every 2 seconds
+            return;
+        controllerPollTicks = 0;
+
+        String^ paths = gcnew String(present_controller_paths().c_str());
+        if (paths == knownControllerPaths) {
+            pendingControllerPaths = nullptr;
+            return;
+        }
+        // Windows needs a moment to finish adding a controller, so act on the second equal reading.
+        if (paths != pendingControllerPaths) {
+            pendingControllerPaths = paths;
+            controllerPollTicks = 4;
+            return;
+        }
+        // Not behind a message box or during a restore. It is retried on the next poll.
+        if (handler_close != 0 || !this->CanFocus)
+            return;
+        pendingControllerPaths = nullptr;
+        bool firstReading = knownControllerPaths == nullptr;
+        knownControllerPaths = paths;
+
+        bool wasConnected[4];
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            wasConnected[i] = device && device->connected;
+        }
+        int preferredSlot = activeSlot;
+        if (preferredSlot >= 0)
+            saveActiveDeviceState();
+        refresh_device_sessions();
+        bool changed = false;
+        for (int i = 0; i < 4; ++i) {
+            device_context *device = get_device_slot(i);
+            if ((device && device->connected) != wasConnected[i])
+                changed = true;
+        }
+        if (changed || !firstReading)
+            refreshAllDeviceCaches(preferredSlot, true);
+    }
+
     private: System::Void taskOverviewTimer_Tick(System::Object^ sender, System::EventArgs^ e) {
         if (shuttingDown)
             return;
+        detectControllerChanges();
         refreshDeviceStatusUi();
         if (activeSlot >= 0) {
             device_context *device = get_device_slot(activeSlot);
@@ -7680,6 +7771,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
             else {
                 return 8;
             }
+
+            // The rows that are not transferred stay black, and the rest keeps its place.
+            if (this->chkBox_IRHalfFrame->Checked && ir_new_config.ir_mode == 0x07 && enable_IRVideoPhoto)
+                ir_max_frag_no = (ir_max_frag_no + 1) / 2 - 1;
         }
 
         // Enable IR Leds. Only the following configurations are supported.

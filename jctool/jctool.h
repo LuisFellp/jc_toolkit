@@ -207,6 +207,7 @@ extern device_context *get_device_slot(int slot);
 extern void set_active_device_context(device_context *device);
 extern void set_thread_device_context(device_context *device);
 extern int refresh_device_sessions();
+extern std::wstring present_controller_paths();
 extern void close_device_sessions();
 
 // The legacy protocol code is expressed in terms of one controller. These

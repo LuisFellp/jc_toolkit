@@ -6,8 +6,12 @@
 #include <memory>
 #include <string>
 // #define NOMINMAX
+#include <vector>
+#include <cwctype>
 #include <Windows.h>
+#include <cfgmgr32.h>
 
+#include "joycon_simulator.h"
 #include "jctool.h"
 #include "ir_sensor.h"
 #include "tune.h"
@@ -17,6 +21,7 @@
 using namespace CppWinFormJoy;
 
 #pragma comment(lib, "SetupAPI")
+#pragma comment(lib, "Cfgmgr32")
 
 bool enable_traffic_dump = false;
 bool check_connection_ok = true;
@@ -168,6 +173,41 @@ int refresh_device_sessions() {
         }
     }
     return connected_count;
+}
+
+// Lists the connected controllers without opening them, so it is cheap enough to poll.
+std::wstring present_controller_paths() {
+    std::wstring paths;
+    if (jc_simulator_enabled()) {
+        hid_device_info *devices = hid_enumerate(0x057E, 0x0000);
+        for (hid_device_info *info = devices; info; info = info->next) {
+            if (info->path)
+                paths.append(info->path, info->path + strlen(info->path)).append(1, L'\n');
+        }
+        hid_free_enumeration(devices);
+        return paths;
+    }
+
+    static GUID hid_interface = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
+    ULONG length = 0;
+    if (CM_Get_Device_Interface_List_SizeW(&length, &hid_interface, nullptr,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || length < 2)
+        return paths;
+    std::vector<wchar_t> list(length);
+    if (CM_Get_Device_Interface_ListW(&hid_interface, nullptr, list.data(), length,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
+        return paths;
+    for (const wchar_t *path = list.data(); *path; path += wcslen(path) + 1) {
+        std::wstring lower(path);
+        for (wchar_t &c : lower)
+            c = towlower(c);
+        if (lower.find(L"057e") != std::wstring::npos &&
+            (lower.find(L"pid&2006") != std::wstring::npos || lower.find(L"pid_2006") != std::wstring::npos ||
+             lower.find(L"pid&2007") != std::wstring::npos || lower.find(L"pid_2007") != std::wstring::npos ||
+             lower.find(L"pid&2009") != std::wstring::npos || lower.find(L"pid_2009") != std::wstring::npos))
+            paths.append(lower).append(1, L'\n');
+    }
+    return paths;
 }
 
 void close_device_sessions() {
@@ -1695,7 +1735,17 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
     int missed_packet_no = 0;
     bool missed_packet = false;
     int initialization = 2;
-    int max_pixels = ((ir_max_frag_no < 218 ? ir_max_frag_no : 217) + 1) * 300;
+    // The statistics cover the whole frame, even when only half of it is transferred.
+    int max_pixels = min(current_device_context()->ir_image_width * current_device_context()->ir_image_height, 218 * 300);
+    // The controller sends a report every 15 ms and repeats a fragment until the next one is requested.
+    // Acknowledging the next fragment right away saves one repeat per frame. Further repeats alternate
+    // with the plain ACK, or a lost report stalls the stream for up to 3 seconds. At higher resolutions
+    // that gain is negligible, so they keep the plain ACK and the retransmission of lost fragments.
+    int repeat_count = 0;
+    bool fast_stream = mode == 0x07 && show_status == 2 && ir_max_frag_no <= 0x0f;
+    auto ack_no = [&](int fragment) -> u8 {
+        return (u8)(fast_stream ? (fragment + 1) % (ir_max_frag_no + 1) : fragment);
+    };
     int white_pixels_percent = 0;
 
     memset(buf_image, 0, 19 * 4096);
@@ -1733,11 +1783,12 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
             got_frag_no = buf_reply[52];
             if (got_frag_no == (previous_frag_no + 1) % (ir_max_frag_no + 1) || mode != 0x07) {
                 previous_frag_no = got_frag_no;
+                repeat_count = 0;
 
                 // ACK for fragment
                 hdr->timer = timming_byte & 0xF;
                 timming_byte++;
-                buf[14] = previous_frag_no;
+                buf[14] = ack_no(previous_frag_no);
                 buf[47] = mcu_crc8_calc(buf + 11, 36);
                 hid_write(handle, buf, sizeof(buf));
 
@@ -1839,7 +1890,7 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
                     // ACK for fragment
                     hdr->timer = timming_byte & 0xF;
                     timming_byte++;
-                    buf[14] = got_frag_no;
+                    buf[14] = ++repeat_count % 2 ? ack_no(got_frag_no) : got_frag_no;
                     buf[47] = mcu_crc8_calc(buf + 11, 36);
                     hid_write(handle, buf, sizeof(buf));
 
@@ -1847,7 +1898,7 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
                 }
                 // Check if missed fragment and request it.
                 else if(missed_packet_no != got_frag_no && !missed_packet) {
-                    if (ir_max_frag_no != 0x03) {
+                    if (ir_max_frag_no > 0x03 && !fast_stream) {
                         //debug
                         //printf("%02X Frag: Missed %02X, Prev: %02X, PrevM: %02X\n", got_frag_no, previous_frag_no + 1, previous_frag_no, missed_packet_no);
 
@@ -1870,7 +1921,7 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
                         missed_packet_no = got_frag_no - 1;
                         missed_packet = true;
                     }
-                    // Check if missed fragment and res is 30x40. Don't request it.
+                    // A new frame arrives sooner than a retransmission at 30x40 and in the fast stream. Don't request it.
                     else {
                         //debug
                         //printf("%02X Frag: Missed but res is 30x40\n", got_frag_no);
@@ -1878,7 +1929,7 @@ int get_raw_ir_image(u8 mode, u8 show_status) {
                         // ACK for fragment
                         hdr->timer = timming_byte & 0xF;
                         timming_byte++;
-                        buf[14] = got_frag_no;
+                        buf[14] = ack_no(got_frag_no);
                         buf[47] = mcu_crc8_calc(buf + 11, 36);
                         hid_write(handle, buf, sizeof(buf));
 
@@ -2337,7 +2388,7 @@ step8:
         pkt->subcmd_21_23_04.reg6_val   = ir_cfg.ir_denoise & 0xFF;
         pkt->subcmd_21_23_04.reg7_addr  = 0x0400; // R: 0x0004 - LSB Buffer Update Time - Default 0x32
         if (ir_cfg.ir_res_reg == 0x69)
-            pkt->subcmd_21_23_04.reg7_val = 0x2d; // A value of <= 0x2d is fast enough for 30 x 40, so the first fragment has the updated frame.  
+            pkt->subcmd_21_23_04.reg7_val = enable_IRVideoPhoto ? 0x18 : 0x2d; // 0x2d updates the buffer in the middle of a streamed 30 x 40 frame, mixing two images. 0x05 never updates it.
         else
             pkt->subcmd_21_23_04.reg7_val = 0x32; // All the other resolutions the default is enough. Otherwise a lower value can break hand analysis.
         pkt->subcmd_21_23_04.reg8_addr  = 0x0700; // R: 0x0007 - Finalize config - Without this, the register changes do not have any effect.
@@ -2550,7 +2601,7 @@ int ir_sensor_config_live(ir_image_config &ir_cfg) {
     pkt->subcmd_21_23_04.reg4_val  = ir_cfg.ir_denoise & 0xFF;
     pkt->subcmd_21_23_04.reg5_addr = 0x0400; // R: 0x0004 - LSB Buffer Update Time - Default 0x32
     if (ir_cfg.ir_res_reg == 0x69)
-        pkt->subcmd_21_23_04.reg5_val = 0x2d; // A value of <= 0x2d is fast enough for 30 x 40, so the first fragment has the updated frame.  
+        pkt->subcmd_21_23_04.reg5_val = enable_IRVideoPhoto ? 0x18 : 0x2d; // See ir_sensor().
     else
         pkt->subcmd_21_23_04.reg5_val = 0x32; // All the other resolutions the default is enough. Otherwise a lower value can break hand analysis.
     pkt->subcmd_21_23_04.reg6_addr = 0x0700; // R: 0x0007 - Finalize config - Without this, the register changes do not have any effect.
