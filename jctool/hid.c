@@ -66,6 +66,7 @@ extern "C" {
 
 #include "hidapi.h"
 #include "hidapi_log.h"
+#include "joycon_simulator.h"
 
 #undef MIN
 #define MIN(x,y) ((x) < (y)? (x): (y))
@@ -134,6 +135,7 @@ extern "C" {
 
 struct hid_device_ {
 		HANDLE device_handle;
+		void *simulator_handle;
 		BOOL blocking;
 		USHORT output_report_length;
 		size_t input_report_length;
@@ -148,6 +150,7 @@ static hid_device *new_hid_device()
 {
 	hid_device *dev = (hid_device*) calloc(1, sizeof(hid_device));
 	dev->device_handle = INVALID_HANDLE_VALUE;
+	dev->simulator_handle = NULL;
 	dev->blocking = TRUE;
 	dev->output_report_length = 0;
 	dev->input_report_length = 0;
@@ -164,7 +167,8 @@ static hid_device *new_hid_device()
 static void free_hid_device(hid_device *dev)
 {
 	CloseHandle(dev->ol.hEvent);
-	CloseHandle(dev->device_handle);
+	if (dev->device_handle != INVALID_HANDLE_VALUE)
+		CloseHandle(dev->device_handle);
 	LocalFree(dev->last_error_str);
 	free(dev->read_buf);
 	free(dev);
@@ -270,6 +274,10 @@ int HID_API_EXPORT hid_exit(void)
 
 struct hid_device_info HID_API_EXPORT * HID_API_CALL hid_enumerate(unsigned short vendor_id, unsigned short product_id)
 {
+	/* Simulation must be isolated from physical HID devices. */
+	if (jc_simulator_enabled())
+		return jc_simulator_enumerate(vendor_id, product_id);
+
 	BOOL res;
 	struct hid_device_info *root = NULL; /* return object */
 	struct hid_device_info *cur_dev = NULL;
@@ -560,6 +568,18 @@ HID_API_EXPORT hid_device * HID_API_CALL hid_open_path(const char *path)
 	BOOLEAN res;
 	NTSTATUS nt_res;
 
+	if (jc_simulator_is_path(path)) {
+		dev = new_hid_device();
+		dev->simulator_handle = jc_simulator_open(path);
+		if (!dev->simulator_handle) {
+			free_hid_device(dev);
+			return NULL;
+		}
+		dev->output_report_length = 49;
+		dev->input_report_length = 64;
+		return dev;
+	}
+
 	if (hid_init() < 0) {
 		return NULL;
 	}
@@ -615,6 +635,9 @@ int HID_API_EXPORT HID_API_CALL hid_write(hid_device *dev, const unsigned char *
 	BOOL res;
     FILE *traffic_dump_file;
     errno_t err_traffic;
+
+	if (dev && dev->simulator_handle)
+		return jc_simulator_write(dev->simulator_handle, data, length);
 
     // Traffic dump debug log
     if (enable_traffic_dump) {
@@ -690,6 +713,9 @@ int HID_API_EXPORT HID_API_CALL hid_read_timeout(hid_device *dev, unsigned char 
 	BOOL res;
     FILE *traffic_dump_file;
     errno_t err_traffic;
+
+	if (dev && dev->simulator_handle)
+		return jc_simulator_read_timeout(dev->simulator_handle, data, length, milliseconds);
 
     // Traffic dump debug log
     if (enable_traffic_dump) {
@@ -787,6 +813,9 @@ int HID_API_EXPORT HID_API_CALL hid_set_nonblocking(hid_device *dev, int nonbloc
 
 int HID_API_EXPORT HID_API_CALL hid_send_feature_report(hid_device *dev, const unsigned char *data, size_t length)
 {
+	if (dev && dev->simulator_handle)
+		return jc_simulator_write(dev->simulator_handle, data, length);
+
 	BOOL res = HidD_SetFeature(dev->device_handle, (PVOID)data, length);
 	if (!res) {
 		register_error(dev, "HidD_SetFeature");
@@ -799,6 +828,9 @@ int HID_API_EXPORT HID_API_CALL hid_send_feature_report(hid_device *dev, const u
 
 int HID_API_EXPORT HID_API_CALL hid_get_feature_report(hid_device *dev, unsigned char *data, size_t length)
 {
+	if (dev && dev->simulator_handle)
+		return jc_simulator_read_timeout(dev->simulator_handle, data, length, 0);
+
 	BOOL res;
 #if 0
 	res = HidD_GetFeature(dev->device_handle, data, length);
@@ -849,12 +881,21 @@ void HID_API_EXPORT HID_API_CALL hid_close(hid_device *dev)
 {
 	if (!dev)
 		return;
+	if (dev->simulator_handle) {
+		jc_simulator_close(dev->simulator_handle);
+		dev->simulator_handle = NULL;
+		free_hid_device(dev);
+		return;
+	}
 	CancelIo(dev->device_handle);
 	free_hid_device(dev);
 }
 
 int HID_API_EXPORT_CALL HID_API_CALL hid_get_manufacturer_string(hid_device *dev, wchar_t *string, size_t maxlen)
 {
+	if (dev && dev->simulator_handle)
+		return jc_simulator_get_manufacturer_string(dev->simulator_handle, string, maxlen);
+
 	BOOL res;
 
 	res = HidD_GetManufacturerString(dev->device_handle, string, sizeof(wchar_t) * MIN(maxlen, MAX_STRING_WCHARS));
@@ -868,6 +909,9 @@ int HID_API_EXPORT_CALL HID_API_CALL hid_get_manufacturer_string(hid_device *dev
 
 int HID_API_EXPORT_CALL HID_API_CALL hid_get_product_string(hid_device *dev, wchar_t *string, size_t maxlen)
 {
+	if (dev && dev->simulator_handle)
+		return jc_simulator_get_product_string(dev->simulator_handle, string, maxlen);
+
 	BOOL res;
 
 	res = HidD_GetProductString(dev->device_handle, string, sizeof(wchar_t) * MIN(maxlen, MAX_STRING_WCHARS));
@@ -881,6 +925,9 @@ int HID_API_EXPORT_CALL HID_API_CALL hid_get_product_string(hid_device *dev, wch
 
 int HID_API_EXPORT_CALL HID_API_CALL hid_get_serial_number_string(hid_device *dev, wchar_t *string, size_t maxlen)
 {
+	if (dev && dev->simulator_handle)
+		return jc_simulator_get_serial_number_string(dev->simulator_handle, string, maxlen);
+
 	BOOL res;
 
 	res = HidD_GetSerialNumberString(dev->device_handle, string, sizeof(wchar_t) * MIN(maxlen, MAX_STRING_WCHARS));
@@ -908,6 +955,8 @@ int HID_API_EXPORT_CALL HID_API_CALL hid_get_indexed_string(hid_device *dev, int
 
 HID_API_EXPORT const wchar_t * HID_API_CALL  hid_error(hid_device *dev)
 {
+	if (dev && dev->simulator_handle)
+		return NULL;
 	return (wchar_t*)dev->last_error_str;
 }
 

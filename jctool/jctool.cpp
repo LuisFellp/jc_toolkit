@@ -12,7 +12,6 @@
 #include "ir_sensor.h"
 #include "tune.h"
 #include "FormJoy.h"
-#include "hidapi.h"
 #include "hidapi_log.h"
 
 using namespace CppWinFormJoy;
@@ -20,9 +19,178 @@ using namespace CppWinFormJoy;
 #pragma comment(lib, "SetupAPI")
 
 bool enable_traffic_dump = false;
+bool check_connection_ok = true;
 
-hid_device *handle;
-hid_device *handle_l;
+device_context *device_slots[4] = { nullptr, nullptr, nullptr, nullptr };
+static device_context *active_device_context = nullptr;
+thread_local device_context *thread_device_context = nullptr;
+
+class device_io_guard {
+public:
+    explicit device_io_guard(device_context *device) : device_(device) {
+        if (device_)
+            EnterCriticalSection(&device_->io_lock);
+    }
+    ~device_io_guard() {
+        if (device_)
+            LeaveCriticalSection(&device_->io_lock);
+    }
+private:
+    device_context *device_;
+};
+
+device_context *current_device_context() {
+    return thread_device_context ? thread_device_context : active_device_context;
+}
+
+device_context *get_device_slot(int slot) {
+    if (slot < 0 || slot >= 4)
+        return nullptr;
+    return device_slots[slot];
+}
+
+void set_active_device_context(device_context *device) {
+    active_device_context = device;
+    thread_device_context = device;
+}
+
+void set_thread_device_context(device_context *device) {
+    thread_device_context = device;
+}
+
+static int get_device_type(unsigned short product_id) {
+    switch (product_id) {
+        case 0x2006: return 1; // Joy-Con (L)
+        case 0x2007: return 2; // Joy-Con (R)
+        case 0x2009: return 3; // Pro Controller
+        default: return 0;
+    }
+}
+
+static device_context *find_device_session(const hid_device_info *info) {
+    for (int i = 0; i < 4; ++i) {
+        device_context *device = device_slots[i];
+        if (!device)
+            continue;
+
+        if (info->path && device->path == info->path)
+            return device;
+
+        if (info->serial_number && info->serial_number[0] &&
+            wcscmp(info->serial_number, L"000000000001") != 0 &&
+            device->product_id == info->product_id && device->serial == info->serial_number)
+            return device;
+    }
+    return nullptr;
+}
+
+int refresh_device_sessions() {
+    hid_init();
+    for (int i = 0; i < 4; ++i) {
+        if (device_slots[i])
+            device_slots[i]->present = false;
+    }
+
+    hid_device_info *devices = hid_enumerate(0x057E, 0x0000);
+    for (hid_device_info *info = devices; info; info = info->next) {
+        int type = get_device_type(info->product_id);
+        if (!type || !info->path)
+            continue;
+
+        device_context *device = find_device_session(info);
+        if (!device) {
+            int empty_slot = -1;
+            for (int i = 0; i < 4; ++i) {
+                if (!device_slots[i]) {
+                    empty_slot = i;
+                    break;
+                }
+            }
+            if (empty_slot < 0)
+                continue;
+
+            device = new device_context();
+            device->slot = empty_slot;
+            device_slots[empty_slot] = device;
+        }
+
+        device->device_type = type;
+        device->product_id = info->product_id;
+        device->path = info->path;
+        device->serial = info->serial_number ? info->serial_number : L"";
+        device->present = true;
+
+        if (!device->connected && device->hid_handle && device->task_kind == DEVICE_TASK_NONE) {
+            hid_close(device->hid_handle);
+            device->hid_handle = nullptr;
+        }
+        if (!device->hid_handle) {
+            device->hid_handle = hid_open_path(device->path.c_str());
+            device->connected = device->hid_handle != nullptr;
+            device->initialized = false;
+            device->packet_counter = 0;
+        }
+    }
+    hid_free_enumeration(devices);
+
+    int connected_count = 0;
+    for (int i = 0; i < 4; ++i) {
+        device_context *device = device_slots[i];
+        if (!device)
+            continue;
+
+        if (!device->present) {
+            device->connected = false;
+            device->cancel_requested = true;
+            device->enable_button_test_state = false;
+            device->enable_ir_video_photo_state = false;
+            device->enable_nfc_scanning_state = false;
+            device->cancel_spi_dump_state = true;
+            if (device->task_kind == DEVICE_TASK_NONE && device->hid_handle) {
+                hid_close(device->hid_handle);
+                device->hid_handle = nullptr;
+                device->initialized = false;
+            }
+        }
+        else if (device->connected) {
+            connected_count++;
+        }
+    }
+
+    if (!active_device_context || !active_device_context->connected) {
+        active_device_context = nullptr;
+        thread_device_context = nullptr;
+        for (int i = 0; i < 4; ++i) {
+            if (device_slots[i] && device_slots[i]->connected) {
+                set_active_device_context(device_slots[i]);
+                break;
+            }
+        }
+    }
+    return connected_count;
+}
+
+void close_device_sessions() {
+    for (int i = 0; i < 4; ++i) {
+        device_context *device = device_slots[i];
+        if (!device)
+            continue;
+        device->cancel_requested = true;
+        device->enable_button_test_state = false;
+        device->enable_ir_video_photo_state = false;
+        device->enable_nfc_scanning_state = false;
+        device->cancel_spi_dump_state = true;
+        if (device->hid_handle) {
+            hid_close(device->hid_handle);
+            device->hid_handle = nullptr;
+        }
+        delete device;
+        device_slots[i] = nullptr;
+    }
+    active_device_context = nullptr;
+    thread_device_context = nullptr;
+    hid_exit();
+}
 
 s16 uint16_to_int16(u16 a) {
     s16 b;
@@ -112,6 +280,7 @@ void AnalogStickCalc(
 
 
 int set_led_busy() {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
     memset(buf, 0, sizeof(buf));
@@ -147,57 +316,40 @@ int set_led_busy() {
 
 
 std::string get_sn(u32 offset, const u16 read_len) {
-    int res;
-    int error_reading = 0;
-    u8 buf[49];
+    device_io_guard io_guard(current_device_context());
+    u8 data[0x1D];
     std::string test = "";
-    while (1) {
-        memset(buf, 0, sizeof(buf));
-        auto hdr = (brcm_hdr *)buf;
-        auto pkt = (brcm_cmd_01 *)(hdr + 1);
-        hdr->cmd = 1;
-        hdr->timer = timming_byte & 0xF;
-        timming_byte++;
-        pkt->subcmd = 0x10;
-        pkt->spi_data.offset = offset;
-        pkt->spi_data.size = read_len;
-        res = hid_write(handle, buf, sizeof(buf));
-
-        int retries = 0;
-        while (1) {
-            res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if ((*(u16*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset))
-                goto check_result;
-
-            retries++;
-            if (retries > 8 || res == 0)
-                break;
-        }
-        error_reading++;
-        if (error_reading > 20)
-            return "Error!";
-    }
-    check_result:
-    if (res >= 0x14 + read_len) {
-        for (int i = 0; i < read_len; i++) {
-            if (buf[0x14 + i] != 0x000) {
-                test += buf[0x14 + i];
-            }else
-                test += "";
-            }
-    }
-    else {
+    memset(data, 0, sizeof(data));
+    if (read_len == 0 || read_len > sizeof(data) || get_spi_data(offset, read_len, data) != 0)
         return "Error!";
+
+    for (int i = 0; i < read_len; i++) {
+        if (data[i] != 0)
+            test += data[i];
     }
     return test;
 }
 
 
+static bool is_safe_spi_read_range(u32 offset, u16 read_len) {
+    return read_len > 0 && read_len <= 0x1D && offset <= 0x7FFFF &&
+        read_len <= 0x80000 - offset;
+}
+
+static bool is_valid_spi_read_reply(const u8 *buf, int res, u32 offset, u16 read_len) {
+    return buf && is_safe_spi_read_range(offset, read_len) &&
+        res >= 0x14 + read_len && buf[0] == 0x21 &&
+        buf[0xD] == 0x90 && buf[0xE] == 0x10 &&
+        *(const u32 *)&buf[0xF] == offset && buf[0x13] == read_len;
+}
+
 int get_spi_data(u32 offset, const u16 read_len, u8 *test_buf) {
-    int res;
+    device_io_guard io_guard(current_device_context());
+    if (!test_buf || !is_safe_spi_read_range(offset, read_len))
+        return 1;
+
     u8 buf[49];
-    int error_reading = 0;
-    while (1) {
+    for (int command_attempt = 0; command_attempt < 3; ++command_attempt) {
         memset(buf, 0, sizeof(buf));
         auto hdr = (brcm_hdr *)buf;
         auto pkt = (brcm_cmd_01 *)(hdr + 1);
@@ -207,34 +359,38 @@ int get_spi_data(u32 offset, const u16 read_len, u8 *test_buf) {
         pkt->subcmd = 0x10;
         pkt->spi_data.offset = offset;
         pkt->spi_data.size = read_len;
-        res = hid_write(handle, buf, sizeof(buf));
+        if (hid_write(handle, buf, sizeof(buf)) < (int)sizeof(buf))
+            continue;
 
-        int retries = 0;
-        while (1) {
-            res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if (res >= 0x14 + read_len && (*(u16*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset))
-                goto check_result;
-
-            retries++;
-            if (retries > 8 || res == 0)
+        for (int read_attempt = 0; read_attempt < 9; ++read_attempt) {
+            memset(buf, 0, sizeof(buf));
+            int res = hid_read_timeout(handle, buf, sizeof(buf), 64);
+            if (is_valid_spi_read_reply(buf, res, offset, read_len)) {
+                memcpy(test_buf, buf + 0x14, read_len);
+                return 0;
+            }
+            if (res <= 0)
                 break;
         }
-        error_reading++;
-        if (error_reading > 20)
-            return 1;
     }
-    check_result:
-    if (res >= 0x14 + read_len) {
-            for (int i = 0; i < read_len; i++) {
-                test_buf[i] = buf[0x14 + i];
-            }
-    }
-    
-    return 0;
+    return 1;
 }
 
 
+static bool is_safe_spi_write_range(u32 offset, u16 write_len) {
+    if (write_len == 0 || write_len > 0x1D || offset > 0x7FFFF ||
+        write_len > 0x80000 - offset)
+        return false;
+    u32 end = offset + write_len;
+    return (offset >= 0x6000 && end <= 0x7000) ||
+        (offset >= 0x8000 && end <= 0x9000) ||
+        (offset >= 0xF000 && end <= 0xF010);
+}
+
 int write_spi_data(u32 offset, const u16 write_len, u8* test_buf) {
+    device_io_guard io_guard(current_device_context());
+    if (!test_buf || !is_safe_spi_write_range(offset, write_len))
+        return 1;
     int res;
     u8 buf[49];
     int error_writing = 0;
@@ -252,41 +408,47 @@ int write_spi_data(u32 offset, const u16 write_len, u8* test_buf) {
             buf[0x10 + i] = test_buf[i];
 
         res = hid_write(handle, buf, sizeof(buf));
+        if (res < (int)sizeof(buf))
+            return 1;
         int retries = 0;
         while (1) {
+            memset(buf, 0, sizeof(buf));
             res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if (res > 0xF && *(u16*)&buf[0xD] == 0x1180)
+            if (res > 15 && buf[0] == 0x21 && buf[0xD] == 0x80 &&
+                buf[0xE] == 0x11 && buf[0xF] == 0)
                 goto check_result;
+            if (res > 15 && buf[0] == 0x21 && buf[0xD] == 0x80 && buf[0xE] == 0x11)
+                return 1;
 
             retries++;
             if (retries > 8 || res == 0)
                 break;
         }
         error_writing++;
-        if (error_writing == 20)
+        if (error_writing == 3)
             return 1;
     }
     check_result:
-    // The ACK carries a status byte: 0x00 is success, 0x01 is write protected.
-    if (buf[0xF] != 0x00)
-        return 1;
-
     // Read the data back. Retry, as an older reply for the same offset may still be queued.
-    u8 check_buf[0x1D];
+    u8 verify_buf[0x21];
     for (int i = 0; i < 3; i++) {
-        if (get_spi_data(offset, write_len, check_buf) == 0 && memcmp(check_buf, test_buf, write_len) == 0)
-            return 0;
         Sleep(20);
+        memset(verify_buf, 0, sizeof(verify_buf));
+        if (get_spi_data(offset, write_len, verify_buf) == 0 &&
+            memcmp(test_buf, verify_buf, write_len) == 0)
+            return 0;
     }
     return 1;
 }
 
 
 int get_device_info(u8* test_buf) {
-    int res;
+    device_io_guard io_guard(current_device_context());
+    if (!test_buf)
+        return 1;
+
     u8 buf[49];
-    int error_reading = 0;
-    while (1) {
+    for (int command_attempt = 0; command_attempt < 3; ++command_attempt) {
         memset(buf, 0, sizeof(buf));
         auto hdr = (brcm_hdr *)buf;
         auto pkt = (brcm_cmd_01 *)(hdr + 1);
@@ -294,31 +456,27 @@ int get_device_info(u8* test_buf) {
         hdr->timer = timming_byte & 0xF;
         timming_byte++;
         pkt->subcmd = 0x02;
-        res = hid_write(handle, buf, sizeof(buf));
-        int retries = 0;
-        while (1) {
-            res = hid_read_timeout(handle, buf, sizeof(buf), 64);        
-            if (res > 0x18 && *(u16*)&buf[0xD] == 0x0282)
-                goto check_result;
+        if (hid_write(handle, buf, sizeof(buf)) < (int)sizeof(buf))
+            continue;
 
-            retries++;
-            if (retries > 8 || res == 0)
+        for (int read_attempt = 0; read_attempt < 9; ++read_attempt) {
+            memset(buf, 0, sizeof(buf));
+            int res = hid_read_timeout(handle, buf, sizeof(buf), 64);
+            if (res >= 0x19 && buf[0] == 0x21 &&
+                buf[0xD] == 0x82 && buf[0xE] == 0x02) {
+                memcpy(test_buf, buf + 0xF, 0xA);
+                return 0;
+            }
+            if (res <= 0)
                 break;
         }
-        error_reading++;
-        if (error_reading > 20)
-            return 1;
     }
-    check_result:
-    for (int i = 0; i < 0xA; i++) {
-        test_buf[i] = buf[0xF + i];
-    }
-
-    return 0;
+    return 1;
 }
 
 
 int get_battery(u8* test_buf) {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
     int error_reading = 0;
@@ -334,7 +492,7 @@ int get_battery(u8* test_buf) {
         int retries = 0;
         while (1) {
             res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if (res > 0x18 && *(u16*)&buf[0xD] == 0x50D0)
+            if (res > 0x10 && *(u16*)&buf[0xD] == 0x50D0)
                 goto check_result;
 
             retries++;
@@ -399,6 +557,7 @@ static void set_imu_enabled(u8 enabled) {
 
 // test_buf: raw temperature (little endian), then the IMU WHO_AM_I value.
 int get_temperature(u8* test_buf) {
+    device_io_guard io_guard(current_device_context());
     u8 ctrl1_xl = 0;
     if (read_imu_regs(0x0F, 1, test_buf + 2) || read_imu_regs(0x10, 1, &ctrl1_xl))
         return 1;
@@ -420,89 +579,58 @@ int get_temperature(u8* test_buf) {
 
 
 int dump_spi(const char *dev_name) {
+    device_io_guard io_guard(current_device_context());
     std::string file_dev_name = dev_name;
-    int error_reading = 0;
 
-    String^ filename_sys = gcnew String(file_dev_name.c_str());
-    file_dev_name = "./" + file_dev_name;
-    // Dump to a side file, so an existing backup survives a failed or cancelled dump.
-    std::string part_name = file_dev_name + ".part";
+    if (file_dev_name.size() < 2 || file_dev_name[1] != ':')
+        file_dev_name = "./" + file_dev_name;
 
     FILE *f;
     errno_t err;
 
-    if ((err = fopen_s(&f, part_name.c_str(), "wb")) != 0) {
-        MessageBox::Show(L"Cannot open file " + filename_sys + L" for writing!\n\nError: " + err, L"Error opening file!", MessageBoxButtons::OK ,MessageBoxIcon::Exclamation);
-        
+    if ((err = fopen_s(&f, file_dev_name.c_str(), "wb")) != 0) {
         return 1;
     }
 
-    int res;
-    u8 buf[49];
-    
+    int result = 0;
+    u8 block[0x1D];
+    u8 verify_block[0x1D];
     u16 read_len = 0x1d;
     u32 offset = 0x0;
     while (offset < 0x80000 && !cancel_spi_dump) {
-        error_reading = 0;
-        std::stringstream offset_label;
-        offset_label << std::fixed << std::setprecision(2) << std::setfill(' ') << offset/1024.0f;
-        offset_label << "KB of 512KB";
-        FormJoy::myform1->label_progress->Text = gcnew String(offset_label.str().c_str());
-        Application::DoEvents();
+        current_device_context()->task_progress = (int)((offset * 100ULL) / 0x80000);
+        bool block_ok = false;
+        for (int attempt = 0; attempt < 3 && !cancel_spi_dump; ++attempt) {
+            memset(block, 0, sizeof(block));
+            if (get_spi_data(offset, read_len, block) != 0)
+                continue;
 
-        while(1) {
-            memset(buf, 0, sizeof(buf));
-            auto hdr = (brcm_hdr *)buf;
-            auto pkt = (brcm_cmd_01 *)(hdr + 1);
-            hdr->cmd = 1;
-            hdr->timer = timming_byte & 0xF;
-            timming_byte++;
-            pkt->subcmd = 0x10;
-            pkt->spi_data.offset = offset;
-            pkt->spi_data.size = read_len;
-            res = hid_write(handle, buf, sizeof(buf));
-            int retries = 0;
-            while (1) {
-                res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-                if (res >= 0x14 + read_len && (*(u16*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset))
-                    goto check_result;
-
-                retries++;
-                if (retries > 8 || res == 0)
-                    break;
-            }
-            // Timeouts count too, otherwise a lost controller hangs the dump forever.
-            error_reading++;
-            if (error_reading > 50) {
-                fclose(f);
-                remove(part_name.c_str());
-                return 1;
-            }     
+            memset(verify_block, 0, sizeof(verify_block));
+            if (get_spi_data(offset, read_len, verify_block) != 0 ||
+                memcmp(block, verify_block, read_len) != 0)
+                continue;
+            block_ok = true;
+            break;
         }
-        check_result:
-        if (fwrite(buf + 0x14, read_len, 1, f) != 1) {
-            fclose(f);
-            remove(part_name.c_str());
-            return 1;
+
+        if (cancel_spi_dump)
+            break;
+        if (!block_ok || fwrite(block, read_len, 1, f) != 1) {
+            result = 1;
+            break;
         }
         offset += read_len;
         if (offset == 0x7FFE6)
             read_len = 0x1A;
     }
-    if (fclose(f) != 0 || cancel_spi_dump) {
-        remove(part_name.c_str());
-        return 1;
-    }
-    if (!MoveFileExA(part_name.c_str(), file_dev_name.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        remove(part_name.c_str());
-        return 1;
-    }
-
-    return 0;
+    if (fclose(f) != 0)
+        result = 1;
+    return result;
 }
 
 
 int send_rumble() {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
     u8 buf2[49];
@@ -611,7 +739,57 @@ int send_rumble() {
 }
 
 
-int send_custom_command(u8* arg) {
+static bool is_safe_debug_command(const u8 *buf_cmd) {
+    if (buf_cmd[0] != 0x01)
+        return false;
+
+    switch (buf_cmd[10]) {
+        case 0x02: // Device information
+        case 0x30: // Player LEDs
+        case 0x38: // HOME LED
+        case 0x50: // Battery voltage
+            return true;
+        case 0x03: // Input report mode; 0x23 is used by MCU firmware update.
+            return buf_cmd[11] == 0x30 || buf_cmd[11] == 0x31 || buf_cmd[11] == 0x3F;
+        case 0x10: { // SPI read only
+            u32 offset = *(const u32 *)&buf_cmd[11];
+            return is_safe_spi_read_range(offset, buf_cmd[15]);
+        }
+        case 0x40: // IMU enable/disable
+        case 0x48: // Rumble enable/disable
+            return buf_cmd[11] <= 1;
+        case 0x43: // Known temperature/IMU register reads only
+            return (buf_cmd[11] == 0x10 && buf_cmd[12] == 0x01) ||
+                (buf_cmd[11] == 0x20 && buf_cmd[12] == 0x02);
+        default:
+            return false;
+    }
+}
+
+static bool command_tail_is_zero(const u8 *buf_cmd, int start) {
+    for (int i = start; i < 49; ++i) {
+        if (buf_cmd[i] != 0)
+            return false;
+    }
+    return true;
+}
+
+static bool is_safe_internal_command(const u8 *buf_cmd) {
+    if (buf_cmd[0] != 0x01)
+        return false;
+    if (buf_cmd[10] == 0x06)
+        return (buf_cmd[11] == 0x00 || buf_cmd[11] == 0x02) && command_tail_is_zero(buf_cmd, 12);
+    if (buf_cmd[10] == 0x07)
+        return command_tail_is_zero(buf_cmd, 11);
+    if (buf_cmd[10] == 0x08)
+        return buf_cmd[11] <= 1 && command_tail_is_zero(buf_cmd, 12);
+    return false;
+}
+
+static int send_custom_command_impl(const u8* arg, size_t arg_len, bool internal_command) {
+    device_io_guard io_guard(current_device_context());
+    if (!arg || arg_len < 6)
+        return 1;
     int res_write;
     int res;
     int byte_seperator = 1;
@@ -623,25 +801,25 @@ int send_custom_command(u8* arg) {
     memset(buf_cmd, 0, sizeof(buf_cmd));
     memset(buf_reply, 0, sizeof(buf_reply));
 
-    buf_cmd[0] = arg[0]; // cmd
+    auto get_arg = [&](size_t index) -> u8 {
+        return index < arg_len ? arg[index] : 0;
+    };
+
+    buf_cmd[0] = get_arg(0); // cmd
     buf_cmd[1] = timming_byte & 0xF;
     timming_byte++;
     // Vibration pattern
-    buf_cmd[2] = buf_cmd[6] = arg[1];
-    buf_cmd[3] = buf_cmd[7] = arg[2];
-    buf_cmd[4] = buf_cmd[8] = arg[3];
-    buf_cmd[5] = buf_cmd[9] = arg[4];
+    buf_cmd[2] = buf_cmd[6] = get_arg(1);
+    buf_cmd[3] = buf_cmd[7] = get_arg(2);
+    buf_cmd[4] = buf_cmd[8] = get_arg(3);
+    buf_cmd[5] = buf_cmd[9] = get_arg(4);
 
-    buf_cmd[10] = arg[5]; // subcmd
-
-    // subcmd x21 crc byte
-    if (arg[5] == 0x21)
-        arg[43] = mcu_crc8_calc(arg + 7, 36);
+    buf_cmd[10] = get_arg(5); // subcmd
 
     output_report_sys = String::Format(L"Cmd:  {0:X2}   Subcmd: {1:X2}\r\n", buf_cmd[0], buf_cmd[10]);
     if (buf_cmd[0] == 0x01 || buf_cmd[0] == 0x10 || buf_cmd[0] == 0x11) {
         for (int i = 6; i < 44; i++) {
-            buf_cmd[5 + i] = arg[i];
+            buf_cmd[5 + i] = get_arg(i);
             output_report_sys += String::Format(L"{0:X2} ", buf_cmd[5 + i]);
             if (byte_seperator == 4)
                 output_report_sys += L" ";
@@ -655,7 +833,7 @@ int send_custom_command(u8* arg) {
     //Use subcmd after command
     else {
         for (int i = 6; i < 44; i++) {
-            buf_cmd[i - 5] = arg[i];
+            buf_cmd[i - 5] = get_arg(i);
             output_report_sys += String::Format(L"{0:X2} ", buf_cmd[i - 5]);
             if (byte_seperator == 4)
                 output_report_sys += L" ";
@@ -666,22 +844,42 @@ int send_custom_command(u8* arg) {
             byte_seperator++;
         }
     }
+    // Subcommand 0x21 carries a CRC over bytes 12..47.
+    if (buf_cmd[10] == 0x21)
+        buf_cmd[48] = mcu_crc8_calc(buf_cmd + 12, 36);
+
+    // Raw debug traffic is allowlisted. In particular, output report 0x03,
+    // report 0x11 and subcommands 0x11/0x12/0x21/0x22 can reach flash or MCU
+    // firmware-update state and must never be sent by this generic entry point.
+    if (!is_safe_debug_command(buf_cmd) &&
+        !(internal_command && is_safe_internal_command(buf_cmd))) {
+        FormJoy::myform1->textBoxDbg_reply->Text =
+            L"Blocked: this raw command is outside the hardware-safe diagnostic allowlist.";
+        return 2;
+    }
     FormJoy::myform1->textBoxDbg_sent->Text = output_report_sys;
 
     //Packet size header + subcommand and uint8 argument
     res_write = hid_write(handle, buf_cmd, sizeof(buf_cmd));
 
-    if (res_write < 0)
-        input_report_sys += L"hid_write failed!\r\n\r\n";
+    if (res_write < (int)sizeof(buf_cmd)) {
+        FormJoy::myform1->textBoxDbg_reply->Text = L"hid_write failed; no reply was accepted.";
+        return 1;
+    }
     int retries = 0;
+    bool matched_reply = false;
+    bool reply_accepted = false;
     while (1) {
+        memset(buf_reply, 0, sizeof(buf_reply));
         res = hid_read_timeout(handle, buf_reply, sizeof(buf_reply), 64);
 
         if (res > 0) {
-            if (arg[0] == 0x01 && buf_reply[0] == 0x21)
+            if (get_arg(0) == 0x01 && buf_reply[0] == 0x21 && res > 14 &&
+                buf_reply[14] == get_arg(5)) {
+                matched_reply = true;
+                reply_accepted = (buf_reply[13] & 0x80) != 0;
                 break;
-            else if (arg[0] != 0x01)
-                break;
+            }
         }
 
         retries++;
@@ -718,7 +916,7 @@ int send_custom_command(u8* arg) {
                 byte_seperator++;
             }
             int crc_check_ok = 0;
-            if (arg[5] == 0x21) {
+            if (get_arg(5) == 0x21) {
                 crc_check_ok = (buf_reply[48] == mcu_crc8_calc(buf_reply + 0xF, 33));
                 if (crc_check_ok)
                     input_report_sys += L"(CRC OK)";
@@ -750,13 +948,30 @@ int send_custom_command(u8* arg) {
     FormJoy::myform1->textBoxDbg_reply->Text = input_report_sys;
     FormJoy::myform1->textBoxDbg_reply_cmd->Text = input_report_cmd;
 
-    return 0;
+    // Reboot/disconnect may close the link before returning its ACK, but an
+    // explicit matching NACK must still be treated as failure.
+    if (get_arg(5) == 0x06 && !matched_reply)
+        return 0;
+    return matched_reply && reply_accepted ? 0 : 1;
+}
+
+int send_custom_command(const u8* arg, size_t arg_len) {
+    return send_custom_command_impl(arg, arg_len, false);
+}
+
+int send_internal_command(const u8* arg, size_t arg_len) {
+    return send_custom_command_impl(arg, arg_len, true);
 }
 
 
 int button_test() {
+    device_io_guard io_guard(current_device_context());
     int res;
     int limit_output = 0;
+    int session_slot = current_device_context()->slot;
+    auto set_session_text = [&](String^ control, String^ value, bool append) {
+        FormJoy::myform1->setSessionControlText(session_slot, control, value, append);
+    };
     String^ input_report_cmd;
     String^ input_report_sys;
     u8 buf_cmd[49];
@@ -799,36 +1014,33 @@ int button_test() {
     error |= get_spi_data(0x6098, 0x12, &stick_model[0x12]);
     error |= get_spi_data(0x8010, 0x16, user_stick_cal);
     error |= get_spi_data(0x8026, 0x1A, user_sensor_cal);
-    if (error) {
-        MessageBox::Show(L"Failed to read the calibration from the device!\n\nPlease try again.",
-            L"Error!", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+    if (error)
         return 1;
-    }
 
     // Analog Stick device parameters
-    FormJoy::myform1->txtBox_devParameters->Text = String::Format(L"Flat surface ACC Offset:\r\n{0:X4} {1:X4} {2:X4}\r\n\r\n\r\nStick Parameters:\r\n{3:X3} {4:X3}\r\n{5:X2} (Deadzone)\r\n{6:X3} (Range ratio)",
+    set_session_text(L"txtBox_devParameters", String::Format(L"Flat surface ACC Offset:\r\n{0:X4} {1:X4} {2:X4}\r\n\r\n\r\nStick Parameters:\r\n{3:X3} {4:X3}\r\n{5:X2} (Deadzone)\r\n{6:X3} (Range ratio)",
         sensor_model[0] | sensor_model[1] << 8,
         sensor_model[2] | sensor_model[3] << 8,
         sensor_model[4] | sensor_model[5] << 8,
         (stick_model[1] << 8) & 0xF00 | stick_model[0], (stick_model[2] << 4) | (stick_model[1] >> 4),
         (stick_model[4] << 8) & 0xF00 | stick_model[3],
-        ((stick_model[5] << 4) | (stick_model[4] >> 4)));
+        ((stick_model[5] << 4) | (stick_model[4] >> 4))), false);
 
     for (int i = 0; i < 10; i = i + 3) {
-        FormJoy::myform1->txtBox_devParameters->Text += String::Format(L"\r\n{0:X3} {1:X3}",
+        set_session_text(L"txtBox_devParameters", String::Format(L"\r\n{0:X3} {1:X3}",
             (stick_model[7 + i] << 8) & 0xF00 | stick_model[6 + i],
-            (stick_model[8 + i] << 4) | (stick_model[7 + i] >> 4));
+            (stick_model[8 + i] << 4) | (stick_model[7 + i] >> 4)), true);
     }
 
-    FormJoy::myform1->txtBox_devParameters2->Text = String::Format(L"Stick Parameters 2:\r\n{0:X3} {1:X3}\r\n{2:X2} (Deadzone)\r\n{3:X3} (Range ratio)",
+    set_session_text(L"txtBox_devParameters2", String::Format(L"Stick Parameters 2:\r\n{0:X3} {1:X3}\r\n{2:X2} (Deadzone)\r\n{3:X3} (Range ratio)",
         (stick_model[19] << 8) & 0xF00 | stick_model[18], (stick_model[20] << 4) | (stick_model[19] >> 4),
         (stick_model[22] << 8) & 0xF00 | stick_model[21],
-        ((stick_model[23] << 4) | (stick_model[22] >> 4)));
+        ((stick_model[23] << 4) | (stick_model[22] >> 4))), false);
 
     for (int i = 0; i < 10; i = i + 3) {
-        FormJoy::myform1->txtBox_devParameters2->Text += String::Format(L"\r\n{0:X3} {1:X3}",
+        set_session_text(L"txtBox_devParameters2", String::Format(L"\r\n{0:X3} {1:X3}",
             (stick_model[25 + i] << 8) & 0xF00 | stick_model[24 + i],
-            (stick_model[26 + i] << 4) | (stick_model[25 + i] >> 4));
+            (stick_model[26 + i] << 4) | (stick_model[25 + i] >> 4)), true);
     }
 
     // Stick calibration
@@ -839,11 +1051,11 @@ int button_test() {
         stick_cal_y_l[0] = stick_cal_y_l[1] - ((factory_stick_cal[8] << 4) | (factory_stick_cal[7] >> 4));
         stick_cal_x_l[2] = stick_cal_x_l[1] + ((factory_stick_cal[1] << 8) & 0xF00 | factory_stick_cal[0]);
         stick_cal_y_l[2] = stick_cal_y_l[1] + ((factory_stick_cal[2] << 4) | (factory_stick_cal[1] >> 4));
-        FormJoy::myform1->textBox_lstick_fcal->Text = String::Format(L"L Stick Factory:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
-            stick_cal_x_l[1], stick_cal_y_l[1], stick_cal_x_l[0], stick_cal_y_l[0], stick_cal_x_l[2], stick_cal_y_l[2]);
+        set_session_text(L"textBox_lstick_fcal", String::Format(L"L Stick Factory:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
+            stick_cal_x_l[1], stick_cal_y_l[1], stick_cal_x_l[0], stick_cal_y_l[0], stick_cal_x_l[2], stick_cal_y_l[2]), false);
     }
     else {
-        FormJoy::myform1->textBox_lstick_fcal->Text = L"L Stick Factory:\r\nNo calibration";
+        set_session_text(L"textBox_lstick_fcal", L"L Stick Factory:\r\nNo calibration", false);
     }
     if (handle_ok != 1) {
         stick_cal_x_r[1] = (factory_stick_cal[10] << 8) & 0xF00 | factory_stick_cal[9];
@@ -852,11 +1064,11 @@ int button_test() {
         stick_cal_y_r[0] = stick_cal_y_r[1] - ((factory_stick_cal[14] << 4) | (factory_stick_cal[13] >> 4));
         stick_cal_x_r[2] = stick_cal_x_r[1] + ((factory_stick_cal[16] << 8) & 0xF00 | factory_stick_cal[15]);
         stick_cal_y_r[2] = stick_cal_y_r[1] + ((factory_stick_cal[17] << 4) | (factory_stick_cal[16] >> 4));
-        FormJoy::myform1->textBox_rstick_fcal->Text = String::Format(L"R Stick Factory:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
-            stick_cal_x_r[1], stick_cal_y_r[1],    stick_cal_x_r[0], stick_cal_y_r[0],    stick_cal_x_r[2], stick_cal_y_r[2]);
+        set_session_text(L"textBox_rstick_fcal", String::Format(L"R Stick Factory:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
+            stick_cal_x_r[1], stick_cal_y_r[1], stick_cal_x_r[0], stick_cal_y_r[0], stick_cal_x_r[2], stick_cal_y_r[2]), false);
     }
     else {
-        FormJoy::myform1->textBox_rstick_fcal->Text = L"R Stick Factory:\r\nNo calibration";
+        set_session_text(L"textBox_rstick_fcal", L"R Stick Factory:\r\nNo calibration", false);
     }
 
     if ((user_stick_cal[0] | user_stick_cal[1] << 8) == 0xA1B2) {
@@ -866,11 +1078,11 @@ int button_test() {
         stick_cal_y_l[0] = stick_cal_y_l[1] - ((user_stick_cal[10] << 4) | (user_stick_cal[9] >> 4));
         stick_cal_x_l[2] = stick_cal_x_l[1] + ((user_stick_cal[3] << 8) & 0xF00 | user_stick_cal[2]);
         stick_cal_y_l[2] = stick_cal_y_l[1] + ((user_stick_cal[4] << 4) | (user_stick_cal[3] >> 4));
-        FormJoy::myform1->textBox_lstick_ucal->Text = String::Format(L"L Stick User:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
-            stick_cal_x_l[1], stick_cal_y_l[1], stick_cal_x_l[0], stick_cal_y_l[0], stick_cal_x_l[2], stick_cal_y_l[2]);
+        set_session_text(L"textBox_lstick_ucal", String::Format(L"L Stick User:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
+            stick_cal_x_l[1], stick_cal_y_l[1], stick_cal_x_l[0], stick_cal_y_l[0], stick_cal_x_l[2], stick_cal_y_l[2]), false);
     }
     else {
-        FormJoy::myform1->textBox_lstick_ucal->Text = L"L Stick User:\r\nNo calibration";
+        set_session_text(L"textBox_lstick_ucal", L"L Stick User:\r\nNo calibration", false);
     }
     if ((user_stick_cal[0xB] | user_stick_cal[0xC] << 8) == 0xA1B2) {
         stick_cal_x_r[1] = (user_stick_cal[14] << 8) & 0xF00 | user_stick_cal[13];
@@ -879,32 +1091,32 @@ int button_test() {
         stick_cal_y_r[0] = stick_cal_y_r[1] - ((user_stick_cal[18] << 4) | (user_stick_cal[17] >> 4));
         stick_cal_x_r[2] = stick_cal_x_r[1] + ((user_stick_cal[20] << 8) & 0xF00 | user_stick_cal[19]);
         stick_cal_y_r[2] = stick_cal_y_r[1] + ((user_stick_cal[21] << 4) | (user_stick_cal[20] >> 4));
-        FormJoy::myform1->textBox_rstick_ucal->Text = String::Format(L"R Stick User:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
-            stick_cal_x_r[1], stick_cal_y_r[1], stick_cal_x_r[0], stick_cal_y_r[0], stick_cal_x_r[2], stick_cal_y_r[2]);
+        set_session_text(L"textBox_rstick_ucal", String::Format(L"R Stick User:\r\nCenter X,Y: ({0:X3}, {1:X3})\r\nX: [{2:X3} - {4:X3}] Y: [{3:X3} - {5:X3}]",
+            stick_cal_x_r[1], stick_cal_y_r[1], stick_cal_x_r[0], stick_cal_y_r[0], stick_cal_x_r[2], stick_cal_y_r[2]), false);
     }
     else {
-        FormJoy::myform1->textBox_rstick_ucal->Text = L"R Stick User:\r\nNo calibration";
+        set_session_text(L"textBox_rstick_ucal", L"R Stick User:\r\nNo calibration", false);
     }
 
     // Sensor calibration
-    FormJoy::myform1->textBox_6axis_cal->Text = L"6-Axis Factory (XYZ):\r\nAcc:  ";
+    set_session_text(L"textBox_6axis_cal", L"6-Axis Factory (XYZ):\r\nAcc:  ", false);
     for (int i = 0; i < 0xC; i = i + 6) {
-        FormJoy::myform1->textBox_6axis_cal->Text += String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
+        set_session_text(L"textBox_6axis_cal", String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
             factory_sensor_cal[i + 0] | factory_sensor_cal[i + 1] << 8,
             factory_sensor_cal[i + 2] | factory_sensor_cal[i + 3] << 8,
-            factory_sensor_cal[i + 4] | factory_sensor_cal[i + 5] << 8);
+            factory_sensor_cal[i + 4] | factory_sensor_cal[i + 5] << 8), true);
     }
     // Acc cal origin position
     sensor_cal[0][0] = uint16_to_int16(factory_sensor_cal[0] | factory_sensor_cal[1] << 8);
     sensor_cal[0][1] = uint16_to_int16(factory_sensor_cal[2] | factory_sensor_cal[3] << 8);
     sensor_cal[0][2] = uint16_to_int16(factory_sensor_cal[4] | factory_sensor_cal[5] << 8);
 
-    FormJoy::myform1->textBox_6axis_cal->Text += L"\r\nGyro: ";
+    set_session_text(L"textBox_6axis_cal", L"\r\nGyro: ", true);
     for (int i = 0xC; i < 0x18; i = i + 6) {
-        FormJoy::myform1->textBox_6axis_cal->Text += String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
+        set_session_text(L"textBox_6axis_cal", String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
             factory_sensor_cal[i + 0] | factory_sensor_cal[i + 1] << 8,
             factory_sensor_cal[i + 2] | factory_sensor_cal[i + 3] << 8,
-            factory_sensor_cal[i + 4] | factory_sensor_cal[i + 5] << 8);
+            factory_sensor_cal[i + 4] | factory_sensor_cal[i + 5] << 8), true);
     }
     // Gyro cal origin position
     sensor_cal[1][0] = uint16_to_int16(factory_sensor_cal[0xC] | factory_sensor_cal[0xD] << 8);
@@ -912,23 +1124,23 @@ int button_test() {
     sensor_cal[1][2] = uint16_to_int16(factory_sensor_cal[0x10] | factory_sensor_cal[0x11] << 8);
 
     if ((user_sensor_cal[0x0] | user_sensor_cal[0x1] << 8) == 0xA1B2) {
-        FormJoy::myform1->textBox_6axis_ucal->Text = L"6-Axis User (XYZ):\r\nAcc:  ";
+        set_session_text(L"textBox_6axis_ucal", L"6-Axis User (XYZ):\r\nAcc:  ", false);
         for (int i = 0; i < 0xC; i = i + 6) {
-            FormJoy::myform1->textBox_6axis_ucal->Text += String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
+            set_session_text(L"textBox_6axis_ucal", String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
                 user_sensor_cal[i + 2] | user_sensor_cal[i + 3] << 8,
                 user_sensor_cal[i + 4] | user_sensor_cal[i + 5] << 8,
-                user_sensor_cal[i + 6] | user_sensor_cal[i + 7] << 8);
+                user_sensor_cal[i + 6] | user_sensor_cal[i + 7] << 8), true);
         }
         // Acc cal origin position
         sensor_cal[0][0] = uint16_to_int16(user_sensor_cal[2] | user_sensor_cal[3] << 8);
         sensor_cal[0][1] = uint16_to_int16(user_sensor_cal[4] | user_sensor_cal[5] << 8);
         sensor_cal[0][2] = uint16_to_int16(user_sensor_cal[6] | user_sensor_cal[7] << 8);
-        FormJoy::myform1->textBox_6axis_ucal->Text += L"\r\nGyro: ";
+        set_session_text(L"textBox_6axis_ucal", L"\r\nGyro: ", true);
         for (int i = 0xC; i < 0x18; i = i + 6) {
-            FormJoy::myform1->textBox_6axis_ucal->Text += String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
+            set_session_text(L"textBox_6axis_ucal", String::Format(L"{0:X4} {1:X4} {2:X4}\r\n      ",
                 user_sensor_cal[i + 2] | user_sensor_cal[i + 3] << 8,
                 user_sensor_cal[i + 4] | user_sensor_cal[i + 5] << 8,
-                user_sensor_cal[i + 6] | user_sensor_cal[i + 7] << 8);
+                user_sensor_cal[i + 6] | user_sensor_cal[i + 7] << 8), true);
         }
         // Gyro cal origin position
         sensor_cal[1][0] = uint16_to_int16(user_sensor_cal[0xE] | user_sensor_cal[0xF] << 8);
@@ -936,7 +1148,7 @@ int button_test() {
         sensor_cal[1][2] = uint16_to_int16(user_sensor_cal[0x12] | user_sensor_cal[0x13] << 8);
     }
     else {
-        FormJoy::myform1->textBox_6axis_ucal->Text = L"\r\n\r\nUser:\r\nNo calibration";
+        set_session_text(L"textBox_6axis_ucal", L"\r\n\r\nUser:\r\nNo calibration", false);
     }
 
 
@@ -1054,8 +1266,8 @@ int button_test() {
             }
 
             if (limit_output == 1) {
-                FormJoy::myform1->textBox_btn_test_reply->Text    = input_report_cmd;
-                FormJoy::myform1->textBox_btn_test_subreply->Text = input_report_sys;
+                set_session_text(L"textBox_btn_test_reply", input_report_cmd, false);
+                set_session_text(L"textBox_btn_test_subreply", input_report_sys, false);
             }
             //Only update every 75ms for better readability. No need for real time parsing.
             else if (limit_output > 4) {
@@ -1063,7 +1275,6 @@ int button_test() {
             }
             limit_output++;
         }
-        Application::DoEvents();
     }
 
     memset(buf_cmd, 0, sizeof(buf_cmd));
@@ -1093,6 +1304,7 @@ int button_test() {
 
 
 int play_tune(int tune_no) {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
     u8 buf2[49];
@@ -1139,7 +1351,6 @@ int play_tune(int tune_no) {
         res = hid_write(handle, buf, sizeof(buf));
         // Joy-con does not reply when Output Report is 0x10
 
-        Application::DoEvents();
     }
 
     // Disable vibration
@@ -1177,10 +1388,33 @@ int play_tune(int tune_no) {
 }
 
 
-int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_start, int loop_end, int loop_wait, int loop_times) {
+int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_start, int loop_end,
+    int loop_wait, int loop_times, const u8 *loaded_file, const u8 *converted_file) {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
     u8 buf2[49];
+    device_context *device = current_device_context();
+    unsigned long long completed_samples = 0;
+    unsigned long long total_samples = samples;
+    if (file_type == 3 || file_type == 4)
+        total_samples = loop_start +
+            (unsigned long long)(loop_end - loop_start) * (1 + loop_times) +
+            (samples - loop_end);
+
+    auto update_progress = [&]() {
+        if (total_samples > 0)
+            device->task_progress = (int)min(100ULL, (completed_samples * 100ULL) / total_samples);
+    };
+    auto interruptible_sleep = [&](int milliseconds) {
+        int remaining = milliseconds;
+        while (remaining > 0 && !device->cancel_requested) {
+            int wait = min(remaining, 20);
+            Sleep(wait);
+            remaining -= wait;
+        }
+        return !device->cancel_requested;
+    };
 
     //Enable Vibration
     memset(buf, 0, sizeof(buf));
@@ -1196,7 +1430,8 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
 
     if (file_type == 1 || file_type == 2) {
         for (int i = 0; i < samples * 4; i = i + 4) {
-            Sleep(sample_rate);
+            if (!interruptible_sleep(sample_rate))
+                goto stop_playback;
             memset(buf, 0, sizeof(buf));
             hdr = (brcm_hdr *)buf;
             pkt = (brcm_cmd_01 *)(hdr + 1);
@@ -1204,22 +1439,23 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
             hdr->timer = timming_byte & 0xF;
             timming_byte++;
             if (file_type == 1) {
-                hdr->rumble_l[0] = FormJoy::myform1->vib_loaded_file[0x0A + i];
-                hdr->rumble_l[1] = FormJoy::myform1->vib_loaded_file[0x0B + i];
-                hdr->rumble_l[2] = FormJoy::myform1->vib_loaded_file[0x0C + i];
-                hdr->rumble_l[3] = FormJoy::myform1->vib_loaded_file[0x0D + i];
+                hdr->rumble_l[0] = loaded_file[0x0A + i];
+                hdr->rumble_l[1] = loaded_file[0x0B + i];
+                hdr->rumble_l[2] = loaded_file[0x0C + i];
+                hdr->rumble_l[3] = loaded_file[0x0D + i];
             }
             //file_type is simple bnvib
             else {
-                hdr->rumble_l[0] = FormJoy::myform1->vib_file_converted[0x0C + i];
-                hdr->rumble_l[1] = FormJoy::myform1->vib_file_converted[0x0D + i];
-                hdr->rumble_l[2] = FormJoy::myform1->vib_file_converted[0x0E + i];
-                hdr->rumble_l[3] = FormJoy::myform1->vib_file_converted[0x0F + i];
+                hdr->rumble_l[0] = converted_file[0x0C + i];
+                hdr->rumble_l[1] = converted_file[0x0D + i];
+                hdr->rumble_l[2] = converted_file[0x0E + i];
+                hdr->rumble_l[3] = converted_file[0x0F + i];
             }
             memcpy(hdr->rumble_r, hdr->rumble_l, sizeof(hdr->rumble_l));
 
             res = hid_write(handle, buf, sizeof(*hdr));
-            Application::DoEvents();
+            completed_samples++;
+            update_progress();
         }
     }
     else if (file_type == 3 || file_type == 4) {
@@ -1230,7 +1466,8 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
             vib_off = 12;
 
         for (int i = 0; i < loop_start * 4; i = i + 4) {
-            Sleep(sample_rate);
+            if (!interruptible_sleep(sample_rate))
+                goto stop_playback;
             memset(buf, 0, sizeof(buf));
             hdr = (brcm_hdr *)buf;
             pkt = (brcm_cmd_01 *)(hdr + 1);
@@ -1238,18 +1475,20 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
             hdr->timer = timming_byte & 0xF;
             timming_byte++;
             
-            hdr->rumble_l[0] = FormJoy::myform1->vib_loaded_file[0x0C + vib_off + i];
-            hdr->rumble_l[1] = FormJoy::myform1->vib_loaded_file[0x0D + vib_off + i];
-            hdr->rumble_l[2] = FormJoy::myform1->vib_loaded_file[0x0E + vib_off + i];
-            hdr->rumble_l[3] = FormJoy::myform1->vib_loaded_file[0x0F + vib_off + i];
+            hdr->rumble_l[0] = loaded_file[0x0C + vib_off + i];
+            hdr->rumble_l[1] = loaded_file[0x0D + vib_off + i];
+            hdr->rumble_l[2] = loaded_file[0x0E + vib_off + i];
+            hdr->rumble_l[3] = loaded_file[0x0F + vib_off + i];
             memcpy(hdr->rumble_r, hdr->rumble_l, sizeof(hdr->rumble_l));
             
             res = hid_write(handle, buf, sizeof(*hdr));
-            Application::DoEvents();
+            completed_samples++;
+            update_progress();
         }
         for (int j = 0; j < 1 + loop_times; j++) {
             for (int i = loop_start * 4; i < loop_end * 4; i = i + 4) {
-                Sleep(sample_rate);
+                if (!interruptible_sleep(sample_rate))
+                    goto stop_playback;
                 memset(buf, 0, sizeof(buf));
                 hdr = (brcm_hdr *)buf;
                 pkt = (brcm_cmd_01 *)(hdr + 1);
@@ -1257,16 +1496,18 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
                 hdr->timer = timming_byte & 0xF;
                 timming_byte++;
                 
-                hdr->rumble_l[0] = FormJoy::myform1->vib_loaded_file[0x0C + vib_off + i];
-                hdr->rumble_l[1] = FormJoy::myform1->vib_loaded_file[0x0D + vib_off + i];
-                hdr->rumble_l[2] = FormJoy::myform1->vib_loaded_file[0x0E + vib_off + i];
-                hdr->rumble_l[3] = FormJoy::myform1->vib_loaded_file[0x0F + vib_off + i];
+                hdr->rumble_l[0] = loaded_file[0x0C + vib_off + i];
+                hdr->rumble_l[1] = loaded_file[0x0D + vib_off + i];
+                hdr->rumble_l[2] = loaded_file[0x0E + vib_off + i];
+                hdr->rumble_l[3] = loaded_file[0x0F + vib_off + i];
                 memcpy(hdr->rumble_r, hdr->rumble_l, sizeof(hdr->rumble_l));
 
                 res = hid_write(handle, buf, sizeof(*hdr));
-                Application::DoEvents();
+                completed_samples++;
+                update_progress();
             }
-            Sleep(sample_rate);
+            if (!interruptible_sleep(sample_rate))
+                goto stop_playback;
             // Disable vibration
             memset(buf, 0, sizeof(buf));
             hdr = (brcm_hdr *)buf;
@@ -1280,10 +1521,12 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
             hdr->rumble_l[3] = 0x40;
             memcpy(hdr->rumble_r, hdr->rumble_l, sizeof(hdr->rumble_l));
             res = hid_write(handle, buf, sizeof(*hdr));
-            Sleep(loop_wait * sample_rate);
+            if (!interruptible_sleep(loop_wait * sample_rate))
+                goto stop_playback;
         }
         for (int i = loop_end * 4; i < samples * 4; i = i + 4) {
-            Sleep(sample_rate);
+            if (!interruptible_sleep(sample_rate))
+                goto stop_playback;
             memset(buf, 0, sizeof(buf));
             hdr = (brcm_hdr *)buf;
             pkt = (brcm_cmd_01 *)(hdr + 1);
@@ -1291,18 +1534,19 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
             hdr->timer = timming_byte & 0xF;
             timming_byte++;
             
-            hdr->rumble_l[0] = FormJoy::myform1->vib_loaded_file[0x0C + vib_off + i];
-            hdr->rumble_l[1] = FormJoy::myform1->vib_loaded_file[0x0D + vib_off + i];
-            hdr->rumble_l[2] = FormJoy::myform1->vib_loaded_file[0x0E + vib_off + i];
-            hdr->rumble_l[3] = FormJoy::myform1->vib_loaded_file[0x0F + vib_off + i];
+            hdr->rumble_l[0] = loaded_file[0x0C + vib_off + i];
+            hdr->rumble_l[1] = loaded_file[0x0D + vib_off + i];
+            hdr->rumble_l[2] = loaded_file[0x0E + vib_off + i];
+            hdr->rumble_l[3] = loaded_file[0x0F + vib_off + i];
             memcpy(hdr->rumble_r, hdr->rumble_l, sizeof(hdr->rumble_l));
 
             res = hid_write(handle, buf, sizeof(*hdr));
-            Application::DoEvents();
+            completed_samples++;
+            update_progress();
         }
     }
-
-    Sleep(sample_rate);
+stop_playback:
+    interruptible_sleep(sample_rate);
     // Disable vibration
     memset(buf, 0, sizeof(buf));
     hdr = (brcm_hdr *)buf;
@@ -1344,15 +1588,16 @@ int play_hd_rumble_file(int file_type, u16 sample_rate, int samples, int loop_st
     res = hid_write(handle, buf, sizeof(buf));
     res = hid_read_timeout(handle, buf, 0, 64);
 
-    return 0;
+    return device->cancel_requested ? 2 : 0;
 }
 
 
 int ir_sensor_auto_exposure(int white_pixels_percent) {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
     u16 new_exposure = 0;
-    int old_exposure = (u16)FormJoy::myform1->numeric_IRExposure->Value;
+    int old_exposure = current_device_context()->ir_exposure;
 
     // Calculate new exposure;
     if (white_pixels_percent == 0)
@@ -1361,7 +1606,7 @@ int ir_sensor_auto_exposure(int white_pixels_percent) {
         old_exposure -= (white_pixels_percent / 4) * 20;
 
     old_exposure = CLAMP(old_exposure, 0, 600);
-    FormJoy::myform1->numeric_IRExposure->Value = old_exposure;
+    current_device_context()->ir_exposure = old_exposure;
     new_exposure = old_exposure * 31200 / 1000;
 
     memset(buf, 0, sizeof(buf));
@@ -1391,7 +1636,12 @@ int ir_sensor_auto_exposure(int white_pixels_percent) {
 
 
 int get_raw_ir_image(u8 show_status) {
+    device_io_guard io_guard(current_device_context());
     std::stringstream ir_status;
+    int session_slot = current_device_context()->slot;
+    auto set_session_text = [&](String^ control, String^ value, bool append) {
+        FormJoy::myform1->setSessionControlText(session_slot, control, value, append);
+    };
 
     int elapsed_time = 0;
     int elapsed_time2 = 0;
@@ -1432,6 +1682,13 @@ int get_raw_ir_image(u8 show_status) {
     // IR Read/ACK loop for fragmented data packets. 
     // It also avoids requesting missed data fragments, we just skip it to not complicate things.
     while (enable_IRVideoPhoto || initialization) {
+        if (current_device_context()->pending_ir_config_update.exchange(false)) {
+            ir_image_config pending_config;
+            EnterCriticalSection(&current_device_context()->ir_config_lock);
+            pending_config = current_device_context()->pending_ir_config;
+            LeaveCriticalSection(&current_device_context()->ir_config_lock);
+            ir_sensor_config_live(pending_config);
+        }
         memset(buf_reply, 0, sizeof(buf_reply));
         hid_read_timeout(handle, buf_reply, sizeof(buf_reply), 200);
 
@@ -1472,11 +1729,13 @@ int get_raw_ir_image(u8 show_status) {
                 ir_status << std::setfill(' ') << std::setw(3);
                 ir_status << std::fixed << std::setprecision(0) << (float)got_frag_no / (float)(ir_max_frag_no + 1) * 100.0f;
                 ir_status << "% - ";
+                current_device_context()->task_progress = ((got_frag_no + 1) * 100) / (ir_max_frag_no + 1);
 
                 //debug
                // printf("%02X Frag: Copy\n", got_frag_no);
 
-                FormJoy::myform1->lbl_IRStatus->Text = gcnew String(ir_status.str().c_str()) + (sw->ElapsedMilliseconds - elapsed_time).ToString() + "ms";
+                set_session_text(L"lbl_IRStatus", gcnew String(ir_status.str().c_str()) +
+                    (sw->ElapsedMilliseconds - elapsed_time).ToString() + "ms", false);
                 elapsed_time = sw->ElapsedMilliseconds;
 
                 // Check if final fragment. Draw the frame.
@@ -1496,15 +1755,15 @@ int get_raw_ir_image(u8 show_status) {
                     noise_level = (float)(*(u16*)&buf_reply[57]) / ((float)(*(u16*)&buf_reply[55]) + 1.0f);
                     white_pixels_percent = (int)((*(u16*)&buf_reply[55] * 100) / max_pixels);
                     avg_intensity_percent = (int)((buf_reply[53] * 100) / 255);
-                    FormJoy::myform1->lbl_IRHelp->Text = String::Format("Amb Noise: {0:f2},  Int: {1:D}%,  FPS: {2:D} ({3:D}ms)\nEXFilter: {4:D},  White Px: {5:D}%,  EXF Int: {6:D}",
-                        noise_level, avg_intensity_percent, (int)(1000 / elapsed_time2), elapsed_time2, *(u16*)&buf_reply[57], white_pixels_percent, buf_reply[54]);
+                    set_session_text(L"lbl_IRHelp", String::Format("Amb Noise: {0:f2},  Int: {1:D}%,  FPS: {2:D} ({3:D}ms)\nEXFilter: {4:D},  White Px: {5:D}%,  EXF Int: {6:D}",
+                        noise_level, avg_intensity_percent, (int)(1000 / elapsed_time2), elapsed_time2,
+                        *(u16*)&buf_reply[57], white_pixels_percent, buf_reply[54]), false);
 
                     elapsed_time2 = sw->ElapsedMilliseconds;
 
                     if (initialization)
                         initialization--;
                 }
-                Application::DoEvents();
             }
             // Repeat/Missed fragment
             else if (got_frag_no  || previous_frag_no) {
@@ -1608,10 +1867,11 @@ int get_raw_ir_image(u8 show_status) {
                 ir_status << std::setfill(' ') << std::setw(3);
                 ir_status << std::fixed << std::setprecision(0) << (float)got_frag_no / (float)(ir_max_frag_no + 1) * 100.0f;
                 ir_status << "% - ";
+                current_device_context()->task_progress = ((got_frag_no + 1) * 100) / (ir_max_frag_no + 1);
 
-                FormJoy::myform1->lbl_IRStatus->Text = gcnew String(ir_status.str().c_str()) + (sw->ElapsedMilliseconds - elapsed_time).ToString() + "ms";
+                set_session_text(L"lbl_IRStatus", gcnew String(ir_status.str().c_str()) +
+                    (sw->ElapsedMilliseconds - elapsed_time).ToString() + "ms", false);
                 elapsed_time = sw->ElapsedMilliseconds;
-                Application::DoEvents();
             }
             
             // Streaming start
@@ -1628,9 +1888,8 @@ int get_raw_ir_image(u8 show_status) {
                 //debug
                 //printf("%02X Frag: 0 %02X\n", buf_reply[52], previous_frag_no);
 
-                FormJoy::myform1->lbl_IRStatus->Text = (sw->ElapsedMilliseconds - elapsed_time).ToString() + "ms";
+                set_session_text(L"lbl_IRStatus", (sw->ElapsedMilliseconds - elapsed_time).ToString() + "ms", false);
                 elapsed_time = sw->ElapsedMilliseconds;
-                Application::DoEvents();
 
                 previous_frag_no = 0;
             }
@@ -1668,6 +1927,7 @@ int get_raw_ir_image(u8 show_status) {
 
 
 int ir_sensor(ir_image_config &ir_cfg) {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[0x170];
     static int output_buffer_length = 49;
@@ -2100,6 +2360,7 @@ stepf:
 
 
 int get_ir_registers(int start_reg, int reg_group) {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[0x170];
     static int output_buffer_length = 49;
@@ -2168,6 +2429,7 @@ int get_ir_registers(int start_reg, int reg_group) {
 
 
 int ir_sensor_config_live(ir_image_config &ir_cfg) {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
 
@@ -2237,6 +2499,7 @@ int ir_sensor_config_live(ir_image_config &ir_cfg) {
 
 
 int nfc_tag_info() {
+    device_io_guard io_guard(current_device_context());
     /////////////////////////////////////////////////////
     // Kudos to Eric Betts (https://github.com/bettse) //
     // for nfc comm starters                           //
@@ -2255,6 +2518,10 @@ int nfc_tag_info() {
     u8  tag_type = 0;
     u16 payload_size = 0;
     bool ntag_init_done = false;
+    int session_slot = current_device_context()->slot;
+    auto set_session_text = [&](String^ control, String^ value, bool append) {
+        FormJoy::myform1->setSessionControlText(session_slot, control, value, append);
+    };
 
     memset(tag_uid_buf, 0, sizeof(tag_uid_buf));
     memset(ntag_buffer, 0, sizeof(ntag_buffer));
@@ -2503,19 +2770,18 @@ step6:
                 // buf[64]: size of following data and it's the last NFC header byte
                 if (buf[49] == 0x2a && *(u16*)&buf[50] == 0x0500 && buf[56] == 0x09) { // buf[56] == 0x09: Tag detected
                     tag_uid_size = buf[64];
-                    FormJoy::myform1->txtBox_nfcUid->Text = "UID:  ";
+                    set_session_text(L"txtBox_nfcUid", L"UID:  ", false);
                     for (int i = 0; i < tag_uid_size; i++) {
                         if (i < tag_uid_size - 1) {
                             tag_type = buf[62]; // Save tag type
                             tag_uid_buf[i] = buf[65 + i]; // Save UID
-                            FormJoy::myform1->txtBox_nfcUid->Text += String::Format("{0:X2}:", buf[65 + i]);
+                            set_session_text(L"txtBox_nfcUid", String::Format("{0:X2}:", buf[65 + i]), true);
                         }
                         else {
-                            FormJoy::myform1->txtBox_nfcUid->Text += String::Format("{0:X2}", buf[65 + i]);
+                            set_session_text(L"txtBox_nfcUid", String::Format("{0:X2}", buf[65 + i]), true);
                         }
                     }
-                    FormJoy::myform1->txtBox_nfcUid->Text += String::Format("\r\nType: {0:s}", buf[62] == 0x2 ? "NTAG" : "MIFARE");
-                    Application::DoEvents();
+                    set_session_text(L"txtBox_nfcUid", String::Format("\r\nType: {0:s}", buf[62] == 0x2 ? "NTAG" : "MIFARE"), true);
                     goto step7;
                 }
                 else if (buf[49] == 0x2a)
@@ -2523,7 +2789,6 @@ step6:
             }
             retries++;
             if (retries > 4 || res == 0) {
-                Application::DoEvents();
                 break;
             }
         }
@@ -2531,9 +2796,9 @@ step6:
         if (error_reading > 100) {
             res_get = 7;
             if (ntag_init_done)
-                FormJoy::myform1->txtBox_NFCTag->Text = String::Format("Tag lost!");
+                set_session_text(L"txtBox_NFCTag", String::Format("Tag lost!"), false);
             else
-                FormJoy::myform1->txtBox_NFCTag->Text = String::Format("No Tag detected!");
+                set_session_text(L"txtBox_NFCTag", String::Format("No Tag detected!"), false);
             goto step9;
         }
     }
@@ -2630,7 +2895,7 @@ step7:
             res = hid_read_timeout(handle, buf2, sizeof(buf2), 64);
             if (buf2[0] == 0x31) {
                 if ((buf2[49] == 0x3a || buf2[49] == 0x2a) && buf2[56] == 0x07) {
-                    FormJoy::myform1->txtBox_NFCTag->Text = String::Format("Error {0:X2}!", buf2[50]);
+                    set_session_text(L"txtBox_NFCTag", String::Format("Error {0:X2}!", buf2[50]), false);
                     goto step9;///////////
                 }
                 else if (buf2[49] == 0x3a && buf2[51] == 0x07) {
@@ -2666,8 +2931,7 @@ step7:
                 }
                 else if (buf2[49] == 0x2a && buf2[56] == 0x04) { // finished
                     if (ntag_init_done) {
-                        FormJoy::myform1->show_ntag_contents(ntag_buffer, ntag_pages);
-                        Application::DoEvents();
+                        FormJoy::myform1->show_ntag_contents(session_slot, ntag_buffer, ntag_pages);
                         goto step9;///////////
                     }
                     ntag_init_done = true;
@@ -2702,7 +2966,7 @@ step7:
         if (error_reading > 9) {
             res_get = 8;
             if (buf[62] == 0x4)
-                FormJoy::myform1->txtBox_NFCTag->Text = String::Format("Mifare reading is not supported for now..");
+                set_session_text(L"txtBox_NFCTag", String::Format("Mifare reading is not supported for now.."), false);
             goto step9;
         }
     }
@@ -2756,6 +3020,7 @@ stepf:
 
 
 int silence_input_report() {
+    device_io_guard io_guard(current_device_context());
     int res;
     u8 buf[49];
     int error_reading = 0;
@@ -2911,47 +3176,145 @@ int test_chamber() {
     }
 
 int device_connection(){
-    if (check_connection_ok) {
-        handle_ok = 0;
-        // Joy-Con (L)
-        if (handle = hid_open(0x57e, 0x2006, nullptr)) {
-            handle_ok = 1;
-            return handle_ok;
-        }
-        // Joy-Con (R)
-        if (handle = hid_open(0x57e, 0x2007, nullptr)) {
-            handle_ok = 2;
-            return handle_ok;
-        }
-        // Pro Controller
-        if (handle = hid_open(0x57e, 0x2009, nullptr)) {
-            handle_ok = 3;
-            return handle_ok;
-        }
-        // Nothing found
-        else {
-            return 0;
-        }
-    }
-    /*
-    //usb test
-    if (!handle_ok) {
-        hid_init();
-        struct hid_device_info *devs = hid_enumerate(0x057E, 0x200e);
-        if (devs){
-            usb_device_print(devs);
-            handle_l = hid_open_path(devs->path);
-            devs = devs->next;
-            handle = hid_open_path(devs->path);
-            printf("\nlol\n");
+    device_context *device = current_device_context();
+    if (!device || !device->hid_handle || !device->connected)
+        return 0;
+    return device->device_type;
+}
 
-            if (handle)
-                handle_ok = 4;
+static int simulator_self_test() {
+    hid_device_info *devices = hid_enumerate(0x057E, 0x0000);
+    int simulated_count = 0;
+    int result = 0;
+    for (hid_device_info *info = devices; info; info = info->next) {
+        if (!info->path || strncmp(info->path, "jctool-sim://", 13) != 0)
+            continue;
+        ++simulated_count;
+        hid_device *test_handle = hid_open_path(info->path);
+        if (!test_handle) {
+            result = 10 + simulated_count;
+            break;
         }
-        hid_free_enumeration(devs);
+
+        unsigned char command[49] = {};
+        unsigned char reply[64] = {};
+        command[0] = 0x01;
+        command[10] = 0x02;
+        if (hid_write(test_handle, command, sizeof(command)) < 0 ||
+            hid_read_timeout(test_handle, reply, sizeof(reply), 50) < 25 ||
+            reply[0] != 0x21 || reply[13] != 0x82 || reply[14] != 0x02) {
+            hid_close(test_handle);
+            result = 20 + simulated_count;
+            break;
+        }
+
+        memset(command, 0, sizeof(command));
+        memset(reply, 0, sizeof(reply));
+        command[0] = 0x01;
+        command[10] = 0x10;
+        *(u32 *)&command[11] = 0x6050;
+        command[15] = 12;
+        if (hid_write(test_handle, command, sizeof(command)) < 0 ||
+            hid_read_timeout(test_handle, reply, sizeof(reply), 50) < 32 ||
+            reply[13] != 0x90 || reply[14] != 0x10 || *(u32 *)&reply[15] != 0x6050) {
+            hid_close(test_handle);
+            result = 30 + simulated_count;
+            break;
+        }
+        hid_close(test_handle);
     }
-    */
-    return handle_ok;
+    hid_free_enumeration(devices);
+    if (result != 0)
+        return result;
+    return simulated_count == 4 ? 0 : 40 + simulated_count;
+}
+
+static int simulator_safe_write_self_test() {
+    refresh_device_sessions();
+    int simulated_count = 0;
+    int result = 0;
+    for (int i = 0; i < 4; ++i) {
+        device_context *device = get_device_slot(i);
+        if (!device || device->path.find("jctool-sim://") != 0)
+            continue;
+        simulated_count++;
+        set_thread_device_context(device);
+        u8 colors[12];
+        memset(colors, 0, sizeof(colors));
+        if (get_spi_data(0x6050, sizeof(colors), colors) != 0 ||
+            write_spi_data(0x6050, sizeof(colors), colors) != 0) {
+            result = 50 + simulated_count;
+            break;
+        }
+        u8 blocked_value = 0;
+        if (write_spi_data(0x0100, 1, &blocked_value) == 0) {
+            result = 60 + simulated_count;
+            break;
+        }
+        if (simulated_count == 1) {
+            char temp_path[MAX_PATH] = {};
+            char temp_file[MAX_PATH] = {};
+            if (GetTempPathA(MAX_PATH, temp_path) == 0 ||
+                GetTempFileNameA(temp_path, "jct", 0, temp_file) == 0) {
+                result = 65;
+                break;
+            }
+            cancel_spi_dump = false;
+            int dump_result = dump_spi(temp_file);
+            FILE *verify_file = nullptr;
+            __int64 file_size = -1;
+            if (dump_result == 0 && fopen_s(&verify_file, temp_file, "rb") == 0) {
+                if (_fseeki64(verify_file, 0, SEEK_END) == 0)
+                    file_size = _ftelli64(verify_file);
+                fclose(verify_file);
+            }
+            DeleteFileA(temp_file);
+            if (dump_result != 0 || file_size != 0x80000) {
+                result = 66;
+                break;
+            }
+        }
+    }
+    close_device_sessions();
+    if (result != 0)
+        return result;
+    if (simulated_count != 4)
+        return 70 + simulated_count;
+
+    u8 reply[49] = {};
+    reply[0] = 0x21;
+    reply[0xD] = 0x90;
+    reply[0xE] = 0x10;
+    *(u32 *)&reply[0xF] = 0x6050;
+    reply[0x13] = 12;
+    if (!is_valid_spi_read_reply(reply, 32, 0x6050, 12) ||
+        is_valid_spi_read_reply(reply, 31, 0x6050, 12))
+        return 80;
+
+    u8 debug_command[49] = {};
+    debug_command[0] = 0x03;
+    if (is_safe_debug_command(debug_command))
+        return 81;
+    debug_command[0] = 0x01;
+    debug_command[10] = 0x11;
+    if (is_safe_debug_command(debug_command))
+        return 82;
+    debug_command[10] = 0x21;
+    if (is_safe_debug_command(debug_command))
+        return 83;
+    debug_command[10] = 0x06;
+    debug_command[11] = 0x02;
+    if (is_safe_debug_command(debug_command) || !is_safe_internal_command(debug_command))
+        return 84;
+    debug_command[12] = 0x01;
+    if (is_safe_internal_command(debug_command))
+        return 85;
+    memset(debug_command, 0, sizeof(debug_command));
+    debug_command[0] = 0x01;
+    debug_command[10] = 0x10;
+    *(u32 *)&debug_command[11] = 0x6050;
+    debug_command[15] = 12;
+    return is_safe_debug_command(debug_command) ? 0 : 86;
 }
 
 [STAThread]
@@ -2963,27 +3326,49 @@ int Main(array<String^>^ args) {
     }
     */
     check_connection_ok = true;
-    while (!device_connection()) {
-        if (MessageBox::Show(
-            L"The device is not paired or the device was disconnected!\n\n" +
-            L"To pair:\n  1. Press and hold the sync button until the leds are on\n" +
-            L"  2. Pair the Bluetooth controller in Windows\n\nTo connect again:\n" +
-            L"  1. Press a button on the controller\n  (If this doesn\'t work, re-pair.)\n\n" +
-            L"To re-pair:\n  1. Go to 'Settings -> Devices' or Devices and Printers'\n" +
-            L"  2. Remove the controller\n  3. Follow the pair instructions",
-            L"CTCaer's Joy-Con Toolkit - Connection Error!",
-            MessageBoxButtons::RetryCancel, MessageBoxIcon::Stop) == System::Windows::Forms::DialogResult::Cancel)
-            return 1;
-    }
-    // Enable debugging
-    if (args->Length > 0) {
-        if (args[0] == "-d")
-            enable_traffic_dump = true; // Enable hid_write/read logging to text file
-        else if (args[0] == "-f")
-            check_connection_ok = false;   // Don't check connection after the 1st successful one
+    bool run_simulator_test = false;
+    bool run_ui_cache_test = false;
+    for (int i = 0; i < args->Length; ++i) {
+        String^ argument = args[i];
+        if (argument == "-d")
+            enable_traffic_dump = true;
+        else if (argument == "-f")
+            check_connection_ok = false;
+        else if (argument == "--sim-self-test") {
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATOR_CONFIG", nullptr);
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATORS", L"L,R,P,L");
+            run_simulator_test = true;
+        }
+        else if (argument == "--ui-cache-self-test") {
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATOR_CONFIG", nullptr);
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATORS", L"L,R,P,L");
+            run_ui_cache_test = true;
+        }
+        else if (argument == "--simulate") {
+            String^ profile = L"L,R,L,R";
+            if (i + 1 < args->Length && !args[i + 1]->StartsWith(L"-"))
+                profile = args[++i];
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATOR_CONFIG", nullptr);
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATORS", profile);
+        }
+        else if (argument->StartsWith(L"--simulate=")) {
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATOR_CONFIG", nullptr);
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATORS", argument->Substring(11));
+        }
+        else if (argument == "--simulate-config" && i + 1 < args->Length) {
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATORS", nullptr);
+            Environment::SetEnvironmentVariable(L"JCTOOL_SIMULATOR_CONFIG", args[++i]);
+        }
     }
 
-    timming_byte = 0x0;
+    if (run_simulator_test) {
+        int result = simulator_self_test();
+        return result == 0 ? simulator_safe_write_self_test() : result;
+    }
+
+    refresh_device_sessions();
+    if (current_device_context())
+        timming_byte = 0x0;
 
     //test_chamber();
 
@@ -2991,6 +3376,13 @@ int Main(array<String^>^ args) {
     Application::SetCompatibleTextRenderingDefault(false);
 
     CppWinFormJoy::FormJoy^  myform1 = gcnew FormJoy();
+
+    if (run_ui_cache_test) {
+        int result = myform1->runGlobalCacheSelfTest() ? 0 : 50;
+        delete myform1;
+        close_device_sessions();
+        return result;
+    }
 
     /*
     //usb test
@@ -3009,6 +3401,8 @@ int Main(array<String^>^ args) {
     */
 
     Application::Run(myform1);
+
+    close_device_sessions();
 
     return 0;
 }
